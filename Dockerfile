@@ -72,10 +72,13 @@ RUN mkdir -p ${SPRINT3D_WEIGHTS} ${TORCH_HOME} \
 RUN python -c "import json, torch; src = {s['name']: s for s in json.load(open('/opt/sprint3d/weights/sources.json'))['sources']}; c = src['naf']['code']; torch.hub.load(c['repo'] + ':' + c['commit'], 'naf', pretrained=False, device='cpu', trust_repo=True, skip_validation=True); print('baked NAF code', c['commit'])" \
     || echo "WARNING: NAF hub bake failed, it will be fetched at runtime"
 
-WORKDIR /app
-COPY handler.py /app/handler.py
+RUN python /opt/sprint3d/scripts/download_weights.py --only students --root ${SPRINT3D_WEIGHTS} \
+    && rm -rf ${SPRINT3D_WEIGHTS}/students/.cache /root/.cache/huggingface
 
-ENV PYTHONPATH=/opt/sprint3d/src \
+WORKDIR /app
+COPY cellocut_remesh.py flex_gemm_autotune.json handler.py /app/
+
+ENV PYTHONPATH=/app:/opt/sprint3d/src \
     SPRINT3D_OFFLOAD=1 \
     PRELOAD_MODEL_ON_BOOT=1 \
     WARMUP_ON_BOOT=1
