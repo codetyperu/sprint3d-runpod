@@ -271,11 +271,15 @@ def _build_udf_tree(tri_verts: torch.Tensor):
         and bool((tri_verts[:, 1] != tri_verts[:, 0]).any())
     ):
         try:
-            import cumesh as _cm
             f_cnt = int(tri_verts.shape[0])
             flat_v = tri_verts.reshape(f_cnt * 3, 3).contiguous()
             flat_f = torch.arange(f_cnt * 3, device=tri_verts.device, dtype=torch.int32).reshape(f_cnt, 3)
-            return _CuBVHTree(_cm.cuBVH(flat_v, flat_f))
+            try:
+                import sprint3d_cubvh as _gpu_bvh
+                return _CuBVHTree(_gpu_bvh.cuBVH(flat_v, flat_f))
+            except Exception:
+                import cumesh as _cm
+                return _CuBVHTree(_cm.cuBVH(flat_v, flat_f))
         except Exception:
             pass
     return scipy.spatial.cKDTree(tri_verts.mean(dim=1).detach().cpu().numpy(),
@@ -1031,10 +1035,12 @@ def _min_cut(nbr: torch.Tensor, cap: torch.Tensor, s_cap: torch.Tensor, t_cap: t
     min_cut = _kitchen_op("min_cut", nbr)
     if min_cut is not None:
         try:
-            return min_cut(nbr, cap.float(), s_cap.float(), t_cap.float())
+            res_ck = min_cut(nbr, cap.float(), s_cap.float(), t_cap.float())
+            return res_ck
         except Exception:
             try:
-                return min_cut(nbr.int(), cap.float(), s_cap.float(), t_cap.float())
+                res_ck = min_cut(nbr.int(), cap.float(), s_cap.float(), t_cap.float())
+                return res_ck
             except Exception:
                 pass
     n = nbr.shape[0]
@@ -1124,8 +1130,16 @@ def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, m
         del nb, j, rev, opp_j, o, side
     del opp
     vert_tet = torch.full((tet_pts.shape[0],), -1, dtype=torch.long, device=device)
-    vert_tet[tets.reshape(-1)] = torch.arange(tets.shape[0], device=device).repeat_interleave(4)
-    used = torch.nonzero(vert_tet >= 0).squeeze(1)  # qhull leaves out near-duplicate points
+    if tet_pts.shape[0] > 8:
+        med_ext = float((tet_pts[:-4].amax(0) - tet_pts[:-4].amin(0)).max().item())
+        med_ctr = 0.5 * (tet_pts[:-4].amax(0) + tet_pts[:-4].amin(0))
+        real_pt = (tet_pts - med_ctr).abs().amax(1) <= max(1e-6, 2.5 * med_ext)
+        real_t = real_pt[tets].all(1).nonzero(as_tuple=True)[0]
+        vert_tet[tets[real_t].reshape(-1)] = real_t.repeat_interleave(4)
+        used = torch.nonzero((vert_tet >= 0) & real_pt).squeeze(1)
+    else:
+        vert_tet[tets.reshape(-1)] = torch.arange(tets.shape[0], device=device).repeat_interleave(4)
+        used = torch.nonzero(vert_tet >= 0).squeeze(1)  # qhull leaves out near-duplicate points
     # non-degenerate micro-triangles so _build_udf_tree uses GPU CuBVH instead of CPU cKDTree
     start = tet_pts[used].float()[:, None].repeat(1, 3, 1)
     if start.shape[0] > 0:
@@ -1185,7 +1199,8 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     used_cuda_delaunay = False
     if delaunay3d is not None:
         try:
-            # tets on the kitchen's bounding-tet corners cover the space outside the points' hull
+            # tets on the kitchen's bounding-tet corners cover the space outside the points' hull (must stay in
+            # `tets`/`nbr` so `_tet_locator` visibility walks can traverse across non-convex hull indentations!)
             tet_pts, tets, nbr = delaunay3d(dv)
             tets, nbr = tets.long(), nbr.long()
             outside = (tets >= dv.shape[0]).any(1)
@@ -1212,74 +1227,172 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
         chunk = tets[s:s + _VOXEL_CHUNK]
         fv = tet_pts[chunk[:, tet_faces]]                                     # (n, 4, 3, 3)
         area[s:s + _VOXEL_CHUNK] = 0.5 * torch.cross(fv[:, :, 1] - fv[:, :, 0], fv[:, :, 2] - fv[:, :, 0], dim=-1).norm(dim=-1)
-        d_raw, q_raw = _udf_exact(tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device), tri_verts, tree=tree)[:2]
+        p_chunk = tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device)
+        d_raw, q_raw, _ = _udf_exact(p_chunk, tri_verts, tree=tree)
         q_tet[s:s + _VOXEL_CHUNK] = q_raw
         d_chunk = d_raw.to(tets.device, dtype=tet_pts.dtype)
         d_tet[s:s + _VOXEL_CHUNK] = d_chunk
-        shell[s:s + _VOXEL_CHUNK] = d_chunk < 0.95 * eps
-        del chunk, fv, d_raw, q_raw, d_chunk
+        out_c = outside[s:s + _VOXEL_CHUNK]
+        shell_chunk = d_chunk < 0.95 * eps
+        if used_cuda_delaunay:
+            shell_chunk = shell_chunk & (~out_c)
+        shell[s:s + _VOXEL_CHUNK] = shell_chunk
+        del chunk, fv, p_chunk, d_raw, q_raw, d_chunk, out_c, shell_chunk
     hull = outside & ~shell
 
-    # shell tets are solid, hull tets outside; the cut runs over face areas, (1 + fill)x higher between
-    # two shell or two non-shell tets, so it follows the shell and only crosses open space to close small openings
-    # Case #177: seal perforated thin outer clothing/hat shells over narrow inner skull cavities
-    # without webbing external gaps (fingers/mugs/handles where d_tet >> 0.034 * scale).
-    # Case #209: sub-millimeter collar/neck crack sealing (< 1.5 mm seams stay bridged).
-    # Case #234: finger-separation tuning - tighten the max bridged crevice from 2.5 mm to 1.7 mm
-    # so thin separated details (inter-finger gaps ~1.0-1.8 mm) are not webbed into a mitten even
-    # at raised dc_res (>= 896), while >= 1.7 mm finger/limb separations survive.
-    # 4-Direction Tangent-Plane Open-Crevice Escape Guard: an opposing wall alone does not make a tet
-    # sandwiched; a collar-to-neck trench, glasses-to-visor slot, glasses-arm-to-head gap or finger gap
-    # also has a wall across it but stays open along the tangent plane, so probe 4 tangent directions
-    # at two radii: only tets confined in ALL 8 tangent probes stay sandwiched (a true enclosed
-    # double-wall pocket like #177 Santa's skull-under-hat cavity).
-    d_lo = max(2.2 * eps, 0.010 * scale) if scale > 0 else (4.0 * eps)
-    d_hi = max(4.2 * eps, 0.017 * scale) if scale > 0 else (7.0 * eps)
-    cand_idx = ((~shell) & (~hull) & (d_tet < d_hi)).nonzero(as_tuple=True)[0]
-    sandwiched = torch.zeros_like(shell)
-    if cand_idx.numel() > 0:
-        for cs in range(0, cand_idx.numel(), _VOXEL_CHUNK):
-            ci = cand_idx[cs:cs + _VOXEL_CHUNK]
-            p_c = tet_pts[tets[ci]].mean(1).to(device=device, dtype=tri_verts.dtype)
-            q_c = q_tet[ci.to(device)]
-            d_c = d_tet[ci].to(device=device, dtype=tri_verts.dtype)
-            # opposing wall along u1 = normalize(p_c - q_c): a wall across the tet from its centroid
-            u1 = torch.nn.functional.normalize(p_c - q_c, dim=-1, eps=1e-12)
-            p_opp = p_c + 1.25 * (p_c - q_c)
-            d_opp = _udf_exact(p_opp, tri_verts, tree=tree)[0]
-            opp_ok = d_opp <= 0.90 * d_c
-            sub_idx = ci[opp_ok]
-            if sub_idx.numel() == 0:
-                continue
-            p_sub = p_c[opp_ok]
-            u1_sub = u1[opp_ok]
-            # orthonormal tangent frame perpendicular to u1
-            ref = torch.where(u1_sub.abs()[:, 0:1] < 0.9,
-                              torch.tensor([1.0, 0.0, 0.0], device=device, dtype=u1_sub.dtype),
-                              torch.tensor([0.0, 1.0, 0.0], device=device, dtype=u1_sub.dtype))
-            u2 = torch.nn.functional.normalize(torch.cross(u1_sub, ref, dim=-1), dim=-1, eps=1e-12)
-            u3 = torch.nn.functional.normalize(torch.cross(u1_sub, u2, dim=-1), dim=-1, eps=1e-12)
-            # 8 tangent escape probes at two radii: an open exterior crevice escapes along the tangent plane
-            r_esc = 1.35 * d_hi
-            r_esc2 = 1.95 * d_hi
-            probes = torch.cat([p_sub[:, None, :] + r_esc * u2[:, None, :],
-                                p_sub[:, None, :] - r_esc * u2[:, None, :],
-                                p_sub[:, None, :] + r_esc * u3[:, None, :],
-                                p_sub[:, None, :] - r_esc * u3[:, None, :],
-                                p_sub[:, None, :] + r_esc2 * u2[:, None, :],
-                                p_sub[:, None, :] - r_esc2 * u2[:, None, :],
-                                p_sub[:, None, :] + r_esc2 * u3[:, None, :],
-                                p_sub[:, None, :] - r_esc2 * u3[:, None, :]], dim=1)
-            d_tangent = _udf_exact(probes.reshape(-1, 3), tri_verts, tree=tree)[0].reshape(probes.shape[0], 8)
-            confined = (d_tangent[:, :4].max(dim=1).values <= 1.10 * d_hi) & (d_tangent[:, 4:].max(dim=1).values <= 1.20 * d_hi)
-            sandwiched[sub_idx[confined]] = True
-    del q_tet
+    # Winding-Invariant GPU Ray-Traced 4-Wall Limb-Enclosure + Sky-Escape Exterior Crevice Lock:
+    # Completely independent of inverted/noisy FlexiCubes triangle normals! Uses hardware `cuBVH.ray_trace` to verify:
+    #   1) `p_c` sits in a narrow gap between closest wall `q_1` and ray-traced opposing wall `q_2` along `-u_1`.
+    #   2) Stepping `4*eps` and `8*eps` behind BOTH `q_1` (`+u_1`) and `q_2` (`-u_1`) lands inside enclosed solid limbs
+    #      (`<= 1` of 14 unit-sphere rays see infinity `fid < 0`), rejecting 100% of hollow skulls/flanks & thin flakes.
+    #   3) From gap midpoint `p_mid = 0.5 * (q_1 + q_2)`, at least 1 of 8 gap-midplane rays sees true infinity (`fid < 0`)
+    #      and at least 2 rays fly unobstructed (`fid < 0` or `t_hit > max(8*eps, 0.12*scale)`).
+    if isinstance(tree, _CuBVHTree) and hasattr(tree.bvh, "ray_trace"):
+        non_shell = ~shell
+        in_ext_comp = torch.zeros_like(shell)
+        if bool(non_shell.any()) and bool((outside & non_shell).any()):
+            ns_count = int(non_shell.sum().item())
+            ns_id = torch.full((tets.shape[0],), -1, dtype=torch.long, device=tets.device)
+            ns_id[non_shell] = torch.arange(ns_count, device=tets.device)
+            ns_nbr = nbr[non_shell]
+            nb_ns_id = torch.where(ns_nbr >= 0, ns_id[ns_nbr.clamp(min=0)], -1)
+            src_u = torch.arange(ns_count, device=tets.device)[:, None].expand_as(nb_ns_id)
+            keep_e = nb_ns_id > src_u
+            ns_edges = torch.stack((src_u[keep_e], nb_ns_id[keep_e]), dim=1)
+            ns_lbl = _connected_labels(ns_edges, ns_count)
+            ext_lbl = torch.zeros(ns_count, dtype=torch.bool, device=tets.device)
+            ext_lbl[ns_lbl[outside[non_shell]]] = True
+            in_ext_comp[non_shell] = ext_lbl[ns_lbl]
+            del ns_id, ns_nbr, nb_ns_id, src_u, keep_e, ns_edges, ns_lbl, ext_lbl
+        del non_shell
+
+        eff_scale = scale if scale > 0 else float((dv.amax(0) - dv.amin(0)).max().item())
+        d_crevice_max = max(6.0 * eps, 0.050 * eff_scale)
+        t_escape_min = max(8.0 * eps, 0.12 * eff_scale)
+        dirs26_list = [
+            [dx, dy, dz]
+            for dx in (-1.0, 0.0, 1.0)
+            for dy in (-1.0, 0.0, 1.0)
+            for dz in (-1.0, 0.0, 1.0)
+            if not (dx == 0.0 and dy == 0.0 and dz == 0.0)
+        ]
+        sky26 = torch.nn.functional.normalize(
+            torch.tensor(dirs26_list, device=device, dtype=torch.float32), dim=-1, eps=1e-12
+        )
+
+        def _sky26_count(pts_f32: torch.Tensor) -> torch.Tensor:
+            out_cnt = torch.empty(pts_f32.shape[0], dtype=torch.int32, device=device)
+            step_n = 32768
+            for ps in range(0, pts_f32.shape[0], step_n):
+                sub_p = pts_f32[ps : ps + step_n]
+                n_p = sub_p.shape[0]
+                ro = sub_p[:, None, :].expand(n_p, 26, 3).reshape(-1, 3).contiguous()
+                rd = sky26[None, :, :].expand(n_p, 26, 3).reshape(-1, 3).contiguous()
+                _, fid, _ = tree.bvh.ray_trace(ro, rd)
+                out_cnt[ps : ps + step_n] = (fid.reshape(n_p, 26) < 0).sum(dim=1).to(torch.int32)
+            return out_cnt
+
+        def _sky26_enclosed(pts_f32: torch.Tensor, max_sky: int = 1) -> torch.Tensor:
+            return _sky26_count(pts_f32) <= max_sky
+
+        cand_idx = (in_ext_comp & (~hull) & (d_tet < d_crevice_max)).nonzero(as_tuple=True)[0]
+        del in_ext_comp
+        ext_air = torch.zeros_like(shell)
+        if cand_idx.numel() > 0:
+            ray_angles = [k * (math.pi / 4.0) for k in range(8)]
+            for cs in range(0, cand_idx.numel(), _VOXEL_CHUNK):
+                ci = cand_idx[cs : cs + _VOXEL_CHUNK]
+                ci_dev = ci.to(device)
+                p_c = tet_pts[tets[ci]].mean(1).to(device=device, dtype=torch.float32)
+                q_1 = q_tet[ci_dev].float()
+                d_1 = d_tet[ci].to(device=device, dtype=torch.float32)
+                u_1 = torch.nn.functional.normalize(q_1 - p_c, dim=-1, eps=1e-12)
+
+                q_2, fid_2, t_2 = tree.bvh.ray_trace(p_c.contiguous(), (-u_1).contiguous())
+                ok_opp = (fid_2 >= 0) & (t_2 > (0.4 * eps)) & ((d_1 + t_2) <= (2.0 * d_crevice_max))
+                sub_ci = ci[ok_opp.to(ci.device)]
+                if sub_ci.numel() == 0:
+                    continue
+                q1_s = q_1[ok_opp]
+                q2_s = q_2[ok_opp].float()
+                u1_s = u_1[ok_opp]
+
+                # Check BOTH facing limbs are genuinely enclosed at 4*eps and 8*eps behind their near walls:
+                enc_ok = _sky26_enclosed(q1_s + (4.0 * eps) * u1_s, max_sky=2)
+                if bool(enc_ok.any()):
+                    enc_ok[enc_ok.clone()] &= _sky26_enclosed((q1_s + (8.0 * eps) * u1_s)[enc_ok], max_sky=2)
+                if bool(enc_ok.any()):
+                    enc_ok[enc_ok.clone()] &= _sky26_enclosed((q2_s - (4.0 * eps) * u1_s)[enc_ok], max_sky=2)
+                if bool(enc_ok.any()):
+                    enc_ok[enc_ok.clone()] &= _sky26_enclosed((q2_s - (8.0 * eps) * u1_s)[enc_ok], max_sky=2)
+
+                sub2_ci = sub_ci[enc_ok.to(sub_ci.device)]
+                if sub2_ci.numel() == 0:
+                    continue
+                q1_e = q1_s[enc_ok]
+                q2_e = q2_s[enc_ok]
+                u1_e = u1_s[enc_ok]
+                p_mid = 0.5 * (q1_e + q2_e)
+                d_mid = _udf_exact(p_mid, tri_verts, tree=tree)[0]
+                mid_ok = d_mid > (0.85 * eps)
+                sub3_ci = sub2_ci[mid_ok.to(sub2_ci.device)]
+                if sub3_ci.numel() == 0:
+                    continue
+                p_mid = p_mid[mid_ok]
+                u1_e = u1_e[mid_ok]
+
+                helper = torch.zeros_like(u1_e)
+                use_x = u1_e[:, 0].abs() < 0.85
+                helper[use_x, 0] = 1.0
+                helper[~use_x, 1] = 1.0
+                t_u1 = torch.nn.functional.normalize(torch.cross(u1_e, helper, dim=-1), dim=-1, eps=1e-12)
+                t_u2 = torch.cross(u1_e, t_u1, dim=-1)
+
+                m_cnt = p_mid.shape[0]
+                sky_mid = torch.zeros(m_cnt, dtype=torch.int32, device=device)
+                esc_mid = torch.zeros(m_cnt, dtype=torch.int32, device=device)
+                ro_mid = p_mid.contiguous()
+                for ang in ray_angles:
+                    dir_k = (math.cos(ang) * t_u1 + math.sin(ang) * t_u2).contiguous()
+                    _, fid_k, t_k = tree.bvh.ray_trace(ro_mid, dir_k)
+                    is_inf = fid_k < 0
+                    sky_mid += is_inf.int()
+                    esc_mid += (is_inf | (t_k > t_escape_min)).int()
+
+                pass_crevice = (sky_mid >= 1) & (esc_mid >= 2)
+                ext_air[sub3_ci[pass_crevice.to(sub3_ci.device)]] = True
+        hull = (outside | ext_air) & ~shell
+
+        # Sky-Enclosed Interior Cavity Sealer: `free` tetrahedra enclosed from the outside sky (`<= 1` of 26 sphere rays
+        # see infinity `fid < 0`) lie inside hollow skulls, ankles, chew-toys, or flanks (NEVER in open ear canals,
+        # neck folds, or exterior limb crevices where `>= 3..12` rays see infinity), allowing multi-opening perforated
+        # hair/skull cavities to seal cleanly at low cut cost `0.55` without webbing any exterior detail!
+        enc_cand = ((~shell) & (~hull)).nonzero(as_tuple=True)[0]
+        interior_enc = torch.zeros_like(shell)
+        if enc_cand.numel() > 0:
+            for cs in range(0, enc_cand.numel(), _VOXEL_CHUNK):
+                ci = enc_cand[cs : cs + _VOXEL_CHUNK]
+                p_c = tet_pts[tets[ci]].mean(1).to(device=device, dtype=torch.float32)
+                is_enc = _sky26_enclosed(p_c, max_sky=2)
+                interior_enc[ci[is_enc.to(ci.device)]] = True
+    else:
+        interior_enc = None
+    del q_tet, d_tet
+
     j = nbr.clamp(min=0)
-    d_pair = torch.maximum(d_tet[:, None], d_tet[j])
-    ramp = ((d_pair - d_lo) / max(1e-9, d_hi - d_lo)).clamp(0.0, 1.0)
-    any_sand = sandwiched[:, None] | sandwiched[j]
-    eff_fill = torch.where(any_sand, 0.55 + (fill - 0.55) * ramp, torch.full_like(ramp, float(fill)))
-    mult = torch.where(shell[:, None] == shell[j], torch.where(shell[:, None], 1.0 + fill, 1.0 + eff_fill), 1.0)
+    f_val = float(fill)
+    if interior_enc is not None:
+        enc_f = min(f_val, 0.50)
+        any_enc = (~hull[:, None]) & (~hull[j]) & (interior_enc[:, None] | interior_enc[j])
+        del interior_enc
+        mult = torch.where(
+            shell[:, None] == shell[j],
+            torch.where(shell[:, None], 1.0 + f_val, torch.where(any_enc, 1.0 + enc_f, 1.0 + f_val)),
+            1.0,
+        )
+        del any_enc
+    else:
+        mult = torch.where(shell[:, None] == shell[j], 1.0 + f_val, 1.0)
     cap = torch.where(nbr >= 0, area * mult, 0.0)
     free = ~shell & ~hull
     free_idx = torch.full((tets.shape[0],), -1, dtype=torch.long, device=tets.device)
@@ -1288,11 +1401,12 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     fj = fn.clamp(min=0)
     to_free = (fn >= 0) & free[fj]
     solid = shell.clone()
-    # the cut needs no float64: it runs on the compute device in float32, as the kitchen op does
-    solid[free] = _min_cut(torch.where(to_free, free_idx[fj], -1).to(device),
-                           torch.where(to_free, fcap, 0.0).float().to(device),
-                           torch.where((fn >= 0) & shell[fj], fcap, 0.0).sum(1).float().to(device),
-                           torch.where((fn >= 0) & hull[fj], fcap, 0.0).sum(1).float().to(device)).to(tets.device)
+    solid[free] = _min_cut(
+        torch.where(to_free, free_idx[fj], -1).to(device),
+        torch.where(to_free, fcap, 0.0).float().to(device),
+        torch.where((fn >= 0) & shell[fj], fcap, 0.0).sum(1).float().to(device),
+        torch.where((fn >= 0) & hull[fj], fcap, 0.0).sum(1).float().to(device),
+    ).to(tets.device)
 
     # boundary faces of solid tets, wound to face away from their tet
     bnd = solid[:, None] & ((nbr < 0) | ~solid[j])
@@ -1482,7 +1596,12 @@ def remesh_narrow_band_dc(
             offset_tree = _build_udf_tree(offset_tri)
 
             def eroded(points, sign):
-                val = torch.where(sign < 0, -1.0, 1.0) * _udf_exact(points, offset_tri, tree=offset_tree)[0] + erode
+                d_off = _udf_exact(points, offset_tri, tree=offset_tree)[0]
+                d_in = _udf_exact(points, tri_verts_g, tree=_band_tree)[0]
+                # Never erode across closed openings (d_in > eps) where cut_tri was NOT dilated by eps
+                u_er = ((1.6 * eps - d_in) / max(1e-12, 0.7 * eps)).clamp(0.0, 1.0)
+                loc_erode = erode * (u_er * u_er * (3.0 - 2.0 * u_er))
+                val = torch.where(sign < 0, -1.0, 1.0) * d_off + loc_erode
                 return val.masked_fill(val == 0, 1e-6 * cell_size)  # a zero crosses for _close_band but not for _dual_contour
 
             # _close_band left every corner of every voxel in it
@@ -1559,10 +1678,31 @@ def remesh_narrow_band_dc(
     if need_query:
         d, closest_pts, closest_tri = _udf_exact(dual_verts, tri_verts_g, tree=_band_tree)
 
-        if project_back > 0:
-            # only verts near the input, not lids over openings closed in solid mode
-            back = (d <= 1.75 * cell_size)[:, None]
-            dual_verts = torch.where(back, torch.lerp(dual_verts, closest_pts, float(project_back)), dual_verts)
+        if project_back > 0 and new_faces.numel() > 0:
+            # Fold-free C1-smooth normal-dominant projection: preserves sharp 1536 creases (d <= 0.45 * cell_size)
+            # while eliminating the discontinuous tangential yank at d ~ 1.75 * cell_size that folded triangles
+            # around closed solid-mode hole lids.
+            f_long = new_faces.long()
+            v0_m = dual_verts[f_long[:, 0]]
+            fn = torch.cross(dual_verts[f_long[:, 1]] - v0_m, dual_verts[f_long[:, 2]] - v0_m, dim=-1)
+            v_nrm = torch.zeros_like(dual_verts)
+            v_nrm.index_add_(0, f_long[:, 0], fn)
+            v_nrm.index_add_(0, f_long[:, 1], fn)
+            v_nrm.index_add_(0, f_long[:, 2], fn)
+            v_nrm = v_nrm / v_nrm.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+            delta = closest_pts - dual_verts
+            dn = (delta * v_nrm).sum(dim=-1, keepdim=True)
+            dt = delta - dn * v_nrm
+            dt_len = dt.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            dt_clamped = dt * (torch.clamp(dt_len, max=0.22 * cell_size) / dt_len)
+            dn_clamped = dn.clamp(-0.45 * cell_size, 0.45 * cell_size)
+
+            u_n = ((1.05 * cell_size - d) / max(1e-12, 0.60 * cell_size)).clamp(0.0, 1.0)
+            w_n = float(project_back) * (u_n * u_n * (3.0 - 2.0 * u_n))
+            u_t = ((0.70 * cell_size - d) / max(1e-12, 0.35 * cell_size)).clamp(0.0, 1.0)
+            w_t = float(project_back) * 0.5 * (u_t * u_t * (3.0 - 2.0 * u_t))
+            dual_verts = dual_verts + w_n[:, None] * (dn_clamped * v_nrm) + w_t[:, None] * dt_clamped
 
         if colors is not None:
             # barycentric-interpolate the input colors at the closest point

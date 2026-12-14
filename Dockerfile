@@ -38,7 +38,8 @@ WORKDIR /opt/sprint3d
 # NOTE: the last block of install.sh ("PYCHECK") imports flex_gemm, whose triton kernels need a GPU driver at import
 # time; the RunPod builder has no GPU ("0 active drivers"), so that final self-check is cut out here (build #1 failed on it
 # after all packages had been installed successfully). The imports are verified at worker start instead.
-RUN sed -i '/^"$PY" - <<.PYCHECK.$/,/^PYCHECK$/c\true' env/install.sh \
+RUN git config --global url."https://github.com/eigen-mirror/eigen".insteadOf "https://gitlab.com/libeigen/eigen" \
+    && sed -i '/^"$PY" - <<.PYCHECK.$/,/^PYCHECK$/c\true' env/install.sh \
     && ! grep -q PYCHECK env/install.sh \
     && PATH=${CONDA_DIR}/bin:$PATH bash env/install.sh \
     && ${CONDA_DIR}/bin/conda clean -afy \
@@ -54,7 +55,8 @@ RUN python -m pip install --no-deps "triton==3.4.0" \
     && (python -m pip install -c /tmp/constraints.txt runpod hf_transfer \
         || python -m pip install --no-deps runpod hf_transfer aiohttp aiohttp-retry backoff requests tomli tomlkit \
               tqdm-loggable py-cpuinfo prettytable colorama paramiko cryptography urllib3 watchdog boto3 click) \
-    && python -c "import runpod, torch; print('imports ok (GPU-free subset)', torch.__version__)" \
+    && python -m pip install --no-deps comfy-kitchen \
+    && python -c "import runpod, torch, comfy_kitchen; print('imports ok (GPU-free subset)', torch.__version__)" \
     && rm -f /tmp/constraints.txt
 
 # Weights that are baked into the image (small, public, sha256-checked by download_weights.py):

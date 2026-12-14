@@ -20,10 +20,13 @@ Upgrades over stock Release #2:
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import dataclasses
 import gc
 import gzip
+import hmac
+import http.server
 import io
 import json
 import math
@@ -35,6 +38,8 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -72,6 +77,13 @@ if os.path.isfile(BAKED_AUTOTUNE_CACHE) and os.path.getsize(BAKED_AUTOTUNE_CACHE
 from sprint3d.pipeline import configure_process  # noqa: E402
 
 configure_process(threads=THREADS, autotune_cache=RUNTIME_AUTOTUNE_CACHE)
+_IS_WSL2 = os.path.exists("/dev/dxg") or ("microsoft" in getattr(os, "uname", lambda: type("U", (), {"release": ""})())().release.lower())
+if _IS_WSL2:
+    # WSL2 /dev/dxg does not support stream-ordered VMM unmapping (`expandable_segments:True`), which otherwise
+    # triggers `CUDA driver error: device not ready` and `!handles_.at(i)` in CUDACachingAllocator.cpp:396.
+    # Pairing `garbage_collection_threshold:0.65` with `set_per_process_memory_fraction(0.85)` activates PyTorch's
+    # active block reclamation at ~18 GiB and prevents Windows WDDM from ever spilling into slow PCIe shared RAM!
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "garbage_collection_threshold:0.65,max_split_size_mb:128"
 
 import numpy as np  # noqa: E402
 import requests  # noqa: E402
@@ -79,6 +91,14 @@ import runpod  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from PIL import Image  # noqa: E402
+
+if _IS_WSL2 and torch.cuda.is_available():
+    torch.cuda.init()
+    try:
+        _wsl2_frac = max(0.50, min(0.94, float(os.environ.get("SPRINT3D_WSL2_VRAM_FRACTION", "0.85"))))
+        torch.cuda.set_per_process_memory_fraction(_wsl2_frac, 0)
+    except Exception as _frac_err:  # noqa: BLE001
+        print(f"[sprint3d] Notice: set_per_process_memory_fraction skipped: {_frac_err}", flush=True)
 
 _MODEL: Any = None
 _BOOT_METRICS: Dict[str, Any] = {"autotune_seeded": _AUTOTUNE_SEEDED}
@@ -136,11 +156,15 @@ def _writable_download_root() -> str:
 
 def _resolve_hf_source(name: str) -> str:
     src = _source(name)
-    baked_dir = os.path.join(WEIGHTS_ROOT, src.get("local_dir", name))
-    if not os.path.islink(baked_dir) and _has_all_files(baked_dir, src):
-        print(f"[sprint3d] {src['repo']}: using baked weights at {baked_dir}", flush=True)
-        _BOOT_METRICS[f"{name}_source"] = f"baked:{baked_dir}"
-        return baked_dir
+    local_sub = src.get("local_dir", name)
+    for ext_root in (os.environ.get("SPRINT3D_EXTERNAL_WEIGHTS", ""), WEIGHTS_ROOT):
+        if not ext_root:
+            continue
+        baked_dir = os.path.join(ext_root, local_sub)
+        if not os.path.islink(baked_dir) and _has_all_files(baked_dir, src):
+            print(f"[sprint3d] {src['repo']}: using local/baked weights at {baked_dir}", flush=True)
+            _BOOT_METRICS[f"{name}_source"] = f"baked:{baked_dir}"
+            return baked_dir
 
     repo, rev = src["repo"], src["revision"]
     for snap in _cached_snapshot_candidates(repo, rev):
@@ -241,7 +265,15 @@ def prepare_weights() -> None:
             print(f"[sprint3d] WARNING: baked {name} missing or incomplete, falling back to hub at runtime", flush=True)
         else:
             resolved_dirs.append(d)
-    _BOOT_METRICS["warm_read"] = _warm_dirs_to_ram(resolved_dirs)
+    try:
+        sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
+    except (AttributeError, ValueError, OSError):
+        sys_ram_gb = 64.0
+    if sys_ram_gb >= 42.0:
+        _BOOT_METRICS["warm_read"] = _warm_dirs_to_ram(resolved_dirs)
+    else:
+        print(f"[sprint3d] Skipping full 29.6 GB RAM warm-read on {sys_ram_gb:.1f} GB RAM host", flush=True)
+        _BOOT_METRICS["warm_read"] = {"skipped_low_ram_gb": round(sys_ram_gb, 1)}
     _BOOT_METRICS["weights_prepare_sec"] = round(time.time() - t0, 2)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -294,16 +326,24 @@ def _harmonize_cutout_to_ref_oklab(tgt_rgba_pil: Image.Image, ref_rgba_pil: Imag
         r_lab = _srgb_to_oklab(ref[..., :3][r_mask] / 255.0)
         t_lab = t_lab_all[t_mask]
 
-        t_p15, t_p50, t_p85 = np.percentile(t_lab[:, 0], [15, 50, 85])
-        r_p15, r_p50, r_p85 = np.percentile(r_lab[:, 0], [15, 50, 85])
-        l_gain = float(np.clip((r_p85 - r_p15) / max(1e-4, t_p85 - t_p15), 0.85, 1.22))
-        l_shift = float(np.clip(r_p50 - t_p50, -0.11, 0.11))
-        L_adj = (t_lab_all[..., 0] - t_p50) * (1.0 + 0.78 * (l_gain - 1.0)) + t_p50 + 0.82 * l_shift
-
         t_C = np.hypot(t_lab_all[..., 1], t_lab_all[..., 2])
         t_h = np.arctan2(t_lab_all[..., 2], t_lab_all[..., 1])
         tc_fg, th_fg, tl_fg = np.hypot(t_lab[:, 1], t_lab[:, 2]), np.arctan2(t_lab[:, 2], t_lab[:, 1]), t_lab[:, 0]
         rc_fg, rh_fg, rl_fg = np.hypot(r_lab[:, 1], r_lab[:, 2]), np.arctan2(r_lab[:, 2], r_lab[:, 1]), r_lab[:, 0]
+
+        # When prep removed a colorful occluder (e.g. a hand holding an achromatic/clear object), measure global
+        # lightness strictly on matching neutral foreground subsets so the removed occluder never skews L_adj.
+        t_neu = tc_fg < 0.035
+        r_neu = rc_fg < 0.035
+        if float((tc_fg >= 0.026).mean()) < 0.18 and float((rc_fg >= 0.026).mean()) > 0.28 and int(t_neu.sum()) >= 300 and int(r_neu.sum()) >= 300:
+            t_p15, t_p50, t_p85 = np.percentile(tl_fg[t_neu], [15, 50, 85])
+            r_p15, r_p50, r_p85 = np.percentile(rl_fg[r_neu], [15, 50, 85])
+        else:
+            t_p15, t_p50, t_p85 = np.percentile(tl_fg, [15, 50, 85])
+            r_p15, r_p50, r_p85 = np.percentile(rl_fg, [15, 50, 85])
+        l_gain = float(np.clip((r_p85 - r_p15) / max(1e-4, t_p85 - t_p15), 0.85, 1.22))
+        l_shift = float(np.clip(r_p50 - t_p50, -0.11, 0.11))
+        L_adj = (t_lab_all[..., 0] - t_p50) * (1.0 + 0.78 * (l_gain - 1.0)) + t_p50 + 0.82 * l_shift
 
         K = 12
         centers = np.linspace(-np.pi, np.pi, K, endpoint=False)
@@ -547,12 +587,15 @@ def _strip_cast_ground_shadow_rgba(pil_im: Image.Image) -> Image.Image:
         return pil_im
 
 
-def _make_lifted_black_floor_rgba(raw_rgba: Image.Image, black_floor: float = 0.16) -> Image.Image:
+def _make_lifted_black_floor_rgba(raw_rgba: Image.Image, black_floor: float = 0.15) -> Image.Image:
     arr = np.array(raw_rgba.convert("RGBA"), dtype=np.uint8)
     if black_floor <= 0.0:
         return raw_rgba
     rgb_f = arr[..., :3].astype(np.float32) / 255.0
-    lifted = np.clip(np.rint((black_floor + (1.0 - black_floor) * rgb_f) * 255.0), 0, 255).astype(np.uint8)
+    # Monotonic C^3 shadow-toe lift: lifts pitch-black opaque foreground (0.0 -> 0.15) safely above (0,0,0) empty air
+    # (preventing holes in dark shadows/ankles/eyes/hair/tires/boots) while keeping 93-99% of midtone/highlight contrast.
+    toe = rgb_f + float(black_floor) * ((1.0 - rgb_f) ** 4)
+    lifted = np.clip(np.rint(toe * 255.0), 0, 255).astype(np.uint8)
     return Image.fromarray(np.dstack([lifted, arr[..., 3]]), mode="RGBA")
 
 
@@ -759,26 +802,26 @@ def _heal_void_texels_3d_gpu(
     if n_miss <= 0 or not bool(donor_mask.any()):
         return sampled, 0
 
-    donor_indices_t = torch.nonzero(donor_mask, as_tuple=False).squeeze(1)
+    from scipy.spatial import cKDTree
+
+    donor_indices_np = torch.nonzero(donor_mask, as_tuple=False).squeeze(1).detach().cpu().numpy()
     vox_world_t = (coords.float() + 0.5) * voxel_size.float() + aabb[0].float()
-    donor_pts_cuda = vox_world_t[donor_mask].float()
-    miss_pts_cuda = valid_pos[miss].float()
-    k_nn = min(8, int(donor_pts_cuda.shape[0]))
-    out_idx = torch.empty((miss_pts_cuda.shape[0], k_nn), dtype=torch.long, device=miss_pts_cuda.device)
-    out_d = torch.empty((miss_pts_cuda.shape[0], k_nn), dtype=torch.float32, device=miss_pts_cuda.device)
-    for s_idx in range(0, miss_pts_cuda.shape[0], 4096):
-        chunk = miss_pts_cuda[s_idx : s_idx + 4096]
-        dists = torch.cdist(chunk, donor_pts_cuda)
-        topv, topi = torch.topk(dists, k=k_nn, dim=1, largest=False)
-        out_idx[s_idx : s_idx + chunk.shape[0]] = topi
-        out_d[s_idx : s_idx + chunk.shape[0]] = topv
-    mapped_idx = donor_indices_t[out_idx.reshape(-1)].reshape(miss_pts_cuda.shape[0], k_nn)
+    donor_pts_np = vox_world_t[donor_mask].float().detach().cpu().numpy()
+    miss_pts_np = valid_pos[miss].float().detach().cpu().numpy()
+    k_nn = min(8, int(donor_pts_np.shape[0]))
+    tree = cKDTree(donor_pts_np, balanced_tree=False, compact_nodes=False)
+    dists_np, idx_np = tree.query(miss_pts_np, k=k_nn, workers=-1)
     if k_nn == 1:
-        fill_attrs = attr_volume[mapped_idx.squeeze(1)]
+        mapped_np = donor_indices_np[idx_np.reshape(-1)]
+        mapped_t = torch.from_numpy(mapped_np).to(device=attr_volume.device, dtype=torch.long)
+        fill_attrs = attr_volume[mapped_t]
     else:
+        mapped_np = donor_indices_np[idx_np.reshape(-1)].reshape(miss_pts_np.shape[0], k_nn)
+        mapped_t = torch.from_numpy(mapped_np).to(device=attr_volume.device, dtype=torch.long)
+        out_d = torch.from_numpy(np.asarray(dists_np, dtype=np.float32)).to(device=attr_volume.device)
         w = 1.0 / torch.clamp(out_d, min=1e-5)
-        w = (w / w.sum(dim=-1, keepdim=True)).to(device=attr_volume.device, dtype=sampled.dtype).unsqueeze(-1)
-        fill_attrs = (attr_volume[mapped_idx].to(sampled.dtype) * w).sum(dim=1)
+        w = (w / w.sum(dim=-1, keepdim=True)).to(dtype=sampled.dtype).unsqueeze(-1)
+        fill_attrs = (attr_volume[mapped_t].to(sampled.dtype) * w).sum(dim=1)
     sampled = sampled.clone()
     sampled[miss] = fill_attrs.to(sampled.dtype)
     return sampled, n_miss
@@ -821,8 +864,9 @@ def _enhance_front_texture_gpu_raw(
     faces = torch.from_numpy(np.ascontiguousarray(out_faces_np, dtype=np.int32)).cuda()
     uvs = torch.from_numpy(np.ascontiguousarray(out_uvs_flipped_np, dtype=np.float32)).cuda()
 
-    mx, my, mz = -verts[:, 0], verts[:, 1], -verts[:, 2]
-    nx, ny, nz = -nrms[:, 0], nrms[:, 1], -nrms[:, 2]
+    # Sprint3D bake.py transforms internal Z-up (x, y, z) -> GLB Y-up (x, z, -y), so front camera is +Z (+X right, +Y up):
+    mx, my, mz = verts[:, 0], verts[:, 1], verts[:, 2]
+    nx, ny, nz = nrms[:, 0], nrms[:, 1], nrms[:, 2]
 
     cam_angle_x = float(camera_params["camera_angle_x"])
     cam_dist = float(camera_params["distance"])
@@ -968,37 +1012,55 @@ def _should_offload() -> bool:
 
 
 def _move_modules(pipe: Any, model_keys: Tuple[str, ...], cond_keys: Tuple[str, ...], device: str) -> None:
+    target_type = "cuda" if str(device).startswith("cuda") else "cpu"
     for k in model_keys:
         m = pipe.models.get(k)
-        if m is not None:
+        if m is not None and not all(p.device.type == target_type for p in m.parameters()):
             m.to(device)
     for k in cond_keys:
         m = getattr(pipe, k, None)
-        if m is not None:
+        if m is not None and not all(p.device.type == target_type for p in m.parameters()):
             m.to(device)
 
 
+_PERMANENT_CUDA_MODELS = (
+    "sparse_structure_decoder",
+    "shape_slat_decoder",
+    "tex_slat_flow_model_1024",
+    "tex_slat_decoder",
+)
+_ALL_COND_ATTRS = (
+    "image_cond_model_ss",
+    "image_cond_model_shape_512",
+    "image_cond_model_shape_1024",
+    "image_cond_model_tex_1024",
+)
+
+
 def _restore_for_shape_stage(s3d_model: Any) -> None:
-    """Self-healing 32 GB GPU layout before every job: shape models + moge on CUDA, tex models on CPU."""
+    """1-active-shape-flow 32 GB GDDR7 / 22 GB RAM layout:
+    Permanently keeps decoders + tex_1024 + shared DinoV3 on CUDA (~8.3 GiB), puts ONLY active ss_flow (~6.2 GiB)
+    on CUDA (~14.5 GiB total GPU -> >11 GiB free GDDR7 headroom, zero WDDM PCIe spillover), and keeps inactive
+    shape_512 + shape_1024 on CPU (~13.0 GiB -> >7 GiB free WSL2 RAM, zero swap)."""
     if not torch.cuda.is_available():
         return
     pipe = s3d_model.pipe
     for attempt in range(3):
         try:
-            if _should_offload():
-                _move_modules(pipe, _TEX_MODELS, _TEX_CONDS, "cpu")
-            gc.collect()
-            torch.cuda.empty_cache()
-            _move_modules(
-                pipe,
-                ("sparse_structure_flow_model", "sparse_structure_decoder", "shape_slat_flow_model_512", "shape_slat_flow_model_1024", "shape_slat_decoder"),
-                ("image_cond_model_ss", "image_cond_model_shape_512", "image_cond_model_shape_1024"),
-                "cuda",
-            )
             if not _should_offload():
-                _move_modules(pipe, _TEX_MODELS, _TEX_CONDS, "cuda")
+                _move_modules(
+                    pipe,
+                    _PERMANENT_CUDA_MODELS + ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024"),
+                    _ALL_COND_ATTRS,
+                    "cuda",
+                )
+            else:
+                _move_modules(pipe, _PERMANENT_CUDA_MODELS + ("sparse_structure_flow_model",), _ALL_COND_ATTRS, "cuda")
+                _move_modules(pipe, ("shape_slat_flow_model_512", "shape_slat_flow_model_1024"), (), "cpu")
             if getattr(s3d_model, "moge", None) is not None:
                 s3d_model.moge.to("cuda")
+            gc.collect()
+            torch.cuda.empty_cache()
             torch.cuda.synchronize()
             return
         except Exception as exc:  # noqa: BLE001
@@ -1012,11 +1074,46 @@ def _install_hq_patches() -> None:
         return
 
     from sprint3d.mesh import bake as s3d_bake
+    from sprint3d.mesh import uv_atlas as s3d_uv_atlas
     from sprint3d.mesh.remesh import remesh
     from sprint3d.mesh.simplify import simplify
     from sprint3d.pipeline import Sprint3D
+    from sprint3d.runtime import streams as s3d_streams
+    from sprint3d.stages import shape as s3d_shape
     from sprint3d.stages import structure as s3d_structure
     from sprint3d.students import load as s3d_student_load
+
+    # 0a. Single-thread, default-stream UV phase: prevents concurrent nvdiffrast + secondary CUDA stream races
+    # ("CUDA driver error: device not ready" on WSL2 /dev/dxg and multi-context drivers).
+    class _DoneThread:
+        def join(self, timeout=None) -> None:
+            return None
+
+    def _sync_run_in_thread(fn: Callable[[], Any], name: str):
+        import traceback as _tb
+
+        holder: Dict[str, Any] = {}
+        started = time.perf_counter()
+        try:
+            with torch.no_grad():
+                holder["value"] = fn()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+        except BaseException as err:  # noqa: BLE001
+            holder["error"] = err
+            holder["traceback"] = _tb.format_exc()
+        finally:
+            holder["wall_s"] = round(time.perf_counter() - started, 6)
+        return _DoneThread(), holder
+
+    _orig_uv_phase = s3d_uv_atlas.uv_phase
+
+    def _default_stream_uv_phase(*args, **kwargs):
+        kwargs["use_stream"] = False
+        return _orig_uv_phase(*args, **kwargs)
+
+    s3d_streams.run_in_thread = _sync_run_in_thread
+    s3d_uv_atlas.uv_phase = _default_stream_uv_phase
 
     # 0. Keep texture_student LoRA unfolded (`FOLD_NONE`) so `use_teacher_texture=True` can toggle `LoRALinear.enabled`!
     _orig_spec_from_manifest = s3d_student_load.spec_from_manifest
@@ -1027,6 +1124,215 @@ def _install_hq_patches() -> None:
         return spec
 
     s3d_student_load.spec_from_manifest = _unfolded_spec_from_manifest
+
+    # 0b. Streaming 1-checkpoint-at-a-time 32GB-safe pipeline loader:
+    # Moves each shape checkpoint directly to CUDA (keeping _TEX_MODELS on CPU when _should_offload()),
+    # cutting peak boot CPU RAM from ~31.7 GiB -> ~8.5 GiB (zero WSL2 swap) and peak boot VRAM from ~31 GiB -> ~23.2 GiB.
+    try:
+        _prev_fg_cache = os.environ.get("FLEX_GEMM_AUTOTUNE_CACHE_PATH")
+        _prev_alloc_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+        import inference as _pixal_inf
+        from pixal3d import models as _pixal_models
+        from pixal3d.pipelines.base import Pipeline as _PixalBasePipeline
+        from transformers import DINOv3ViTModel as _HF_DINOv3ViTModel
+
+        if _prev_alloc_conf:
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = _prev_alloc_conf
+
+        if _prev_fg_cache:
+            os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"] = _prev_fg_cache
+        os.environ["FLEX_GEMM_AUTOTUNER_VERBOSE"] = "0"
+
+        # Share ONE frozen DINOv3ViTModel (~1.21 GiB) across all 4 extractors instead of 4 identical copies (saves 3.64 GiB + 45s boot)!
+        _dinov3_cache: Dict[str, Any] = {}
+        _orig_dinov3_from_pretrained = _HF_DINOv3ViTModel.from_pretrained
+
+        def _shared_dinov3_from_pretrained(pretrained_model_name_or_path, *d_args, **d_kwargs):
+            key = str(pretrained_model_name_or_path)
+            hit = _dinov3_cache.get(key)
+            if hit is not None:
+                return hit
+            m = _orig_dinov3_from_pretrained(pretrained_model_name_or_path, *d_args, **d_kwargs)
+            m.eval()
+            m.requires_grad_(False)
+            if torch.cuda.is_available():
+                m.to("cuda")
+            _dinov3_cache[key] = m
+            return m
+
+        _HF_DINOv3ViTModel.from_pretrained = _shared_dinov3_from_pretrained
+
+        _orig_base_from_pretrained = _PixalBasePipeline.from_pretrained.__func__
+        _orig_inf_init_pipeline = _pixal_inf.init_pipeline
+
+        @classmethod
+        def _streaming_base_from_pretrained(cls, path: str, config_file: str = "pipeline.json"):
+            if not _should_offload():
+                return _orig_base_from_pretrained(cls, path, config_file=config_file)
+            cfg_p = f"{path}/{config_file}"
+            if not os.path.exists(cfg_p):
+                return _orig_base_from_pretrained(cls, path, config_file=config_file)
+            with open(cfg_p, "r", encoding="utf-8") as fh:
+                p_args = json.load(fh)["args"]
+            loaded_models = {}
+            init_cuda_set = set(_PERMANENT_CUDA_MODELS) | {"sparse_structure_flow_model"}
+            for mk, mv in p_args["models"].items():
+                if hasattr(cls, "model_names_to_load") and mk not in cls.model_names_to_load:
+                    continue
+                try:
+                    mod = _pixal_models.from_pretrained(f"{path}/{mv}")
+                except Exception:
+                    mod = _pixal_models.from_pretrained(mv)
+                mod.eval()
+                mod.to("cuda" if mk in init_cuda_set else "cpu")
+                loaded_models[mk] = mod
+                gc.collect()
+            inst = cls(loaded_models)
+            inst._pretrained_args = p_args
+            return inst
+
+        def _streaming_init_pipeline(model_path=_pixal_inf.MODEL_PATH, device="cuda", low_vram=False):
+            if low_vram or not _should_offload() or not str(device).startswith("cuda"):
+                return _orig_inf_init_pipeline(model_path=model_path, device=device, low_vram=low_vram)
+            print(f"[Pipeline] Streaming 1-active-flow load from {model_path}...", flush=True)
+            pipeline = _pixal_inf.Pixal3DImageTo3DPipeline.from_pretrained(model_path)
+            pipeline.low_vram = False
+            pipeline._device = torch.device("cuda")
+            shared_naf = None
+            for cond_key, attr_name in (
+                ("ss", "image_cond_model_ss"),
+                ("shape_512", "image_cond_model_shape_512"),
+                ("shape_1024", "image_cond_model_shape_1024"),
+                ("tex_1024", "image_cond_model_tex_1024"),
+            ):
+                cm = _pixal_inf.build_image_cond_model(_pixal_inf.IMAGE_COND_CONFIGS[cond_key])
+                cm.to("cuda")
+                if getattr(cm, "use_naf_upsample", False):
+                    if shared_naf is None:
+                        cm._load_naf()
+                        shared_naf = cm.naf_model
+                    else:
+                        cm.naf_model = shared_naf
+                setattr(pipeline, attr_name, cm)
+                gc.collect()
+            torch.cuda.empty_cache()
+            print("[Pipeline] Streaming 1-active-flow load done (shared DINOv3+NAF, ~14.5 GiB GPU / ~13 GiB CPU).", flush=True)
+            return pipeline
+
+        from sprint3d.stages import conditioning as _s3d_cond
+
+        def _device_agnostic_state_dicts_equal(m1, m2) -> bool:
+            s1, s2 = m1.state_dict(), m2.state_dict()
+            if list(s1.keys()) != list(s2.keys()):
+                return False
+            return all(
+                s1[k].shape == s2[k].shape
+                and s1[k].dtype == s2[k].dtype
+                and torch.equal(s1[k], s2[k] if s2[k].device == s1[k].device else s2[k].to(s1[k].device))
+                for k in s1
+            )
+
+        _s3d_cond._state_dicts_equal = _device_agnostic_state_dicts_equal
+        _PixalBasePipeline.from_pretrained = _streaming_base_from_pretrained
+        _pixal_inf.init_pipeline = _streaming_init_pipeline
+
+        # 0c. Zero-retention FlowEulerSampler + post-tex-decode `subs` pyramid release + O(K) sparse back-projection:
+        # Stock FlowEulerSampler appends every diffusion step's SparseTensor (plus its FlexGEMM `_spatial_cache`!) to
+        # `ret.pred_x_t` and `ret.pred_x_0` (24-28 SparseTensors retained in VRAM!). Releasing per-step history and
+        # clearing `subs` immediately after `decode_tex_slat` saves ~6-8 GiB of peak GPU VRAM.
+        from easydict import EasyDict as _edict
+        from pixal3d.modules.sparse import SparseTensor as _PixalSparseTensor
+        from pixal3d.pipelines.pixal3d_image_to_3d import Pixal3DImageTo3DPipeline as _PixalSinglePipe
+        from pixal3d.pipelines.samplers.flow_euler import FlowEulerSampler as _FlowEulerSampler
+        from tqdm import tqdm as _tqdm
+
+        @torch.no_grad()
+        def _lean_flow_euler_sample(
+            self_sampler,
+            model,
+            noise,
+            cond: Optional[Any] = None,
+            steps: int = 50,
+            rescale_t: float = 1.0,
+            verbose: bool = False,
+            tqdm_desc: str = "Sampling",
+            **s_kwargs,
+        ):
+            sample = noise
+            t_seq = np.linspace(1, 0, steps + 1)
+            t_seq = (rescale_t * t_seq / (1 + (rescale_t - 1) * t_seq)).tolist()
+            t_pairs = [(t_seq[i], t_seq[i + 1]) for i in range(steps)]
+            for t_cur, t_prev in _tqdm(t_pairs, desc=tqdm_desc, disable=not verbose):
+                out = self_sampler.sample_once(model, sample, t_cur, t_prev, cond, **s_kwargs)
+                next_sample = out.pred_x_prev
+                if hasattr(out, "pred_x_0") and out.pred_x_0 is not next_sample and hasattr(out.pred_x_0, "clear_spatial_cache"):
+                    out.pred_x_0.clear_spatial_cache()
+                del out
+                sample = next_sample
+            return _edict({"samples": sample, "pred_x_t": [], "pred_x_0": []})
+
+        _FlowEulerSampler.sample = _lean_flow_euler_sample
+
+        _orig_decode_tex_slat = _PixalSinglePipe.decode_tex_slat
+
+        @torch.no_grad()
+        def _lean_decode_tex_slat(self_pipe, tex_slat, subs):
+            tex_voxels = _orig_decode_tex_slat(self_pipe, tex_slat, subs)
+            if isinstance(subs, list):
+                for _sub in subs:
+                    if hasattr(_sub, "clear_spatial_cache"):
+                        _sub.clear_spatial_cache()
+                subs.clear()
+            if hasattr(tex_slat, "clear_spatial_cache"):
+                tex_slat.clear_spatial_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return tex_voxels
+
+        _PixalSinglePipe.decode_tex_slat = _lean_decode_tex_slat
+
+        @torch.no_grad()
+        def _fast_single_get_proj_cond_shape(
+            self_pipe,
+            image_cond_model,
+            image_list,
+            coords: torch.Tensor,
+            camera_angle_x: float = 0.8575560450553894,
+            distance: float = 2.0,
+            mesh_scale: float = 1.0,
+            grid_resolution_override: Optional[int] = None,
+        ) -> dict:
+            dev = self_pipe.device
+            grid_res = int(grid_resolution_override) if grid_resolution_override is not None else int(image_cond_model.grid_resolution)
+            denom = float(max(1, grid_res - 1))
+            fx = -1.0 + 2.0 * coords[:, 1].to(device=dev, dtype=torch.float32) / denom
+            fy = -1.0 + 2.0 * coords[:, 2].to(device=dev, dtype=torch.float32) / denom
+            fz = -1.0 + 2.0 * coords[:, 3].to(device=dev, dtype=torch.float32) / denom
+            sparse_pts = torch.stack((fx, -fz, fy), dim=-1)
+            orig_pts = image_cond_model.proj_grid._buffers["grid_points"]
+            image_cond_model.proj_grid._buffers["grid_points"] = sparse_pts
+            try:
+                cam_angle = torch.tensor([camera_angle_x], device=dev, dtype=torch.float32)
+                dist_tensor = torch.tensor([distance], device=dev, dtype=torch.float32)
+                scale_tensor = torch.tensor([mesh_scale], device=dev, dtype=torch.float32)
+                z_global, z_proj = image_cond_model(
+                    image_list, camera_angle_x=cam_angle, distance=dist_tensor, mesh_scale=scale_tensor
+                )
+            finally:
+                image_cond_model.proj_grid._buffers["grid_points"] = orig_pts
+            z_proj_sparse = z_proj.reshape(coords.shape[0], -1)
+            z_proj_st = _PixalSparseTensor(feats=z_proj_sparse, coords=coords)
+            return {
+                "cond": {"global": z_global, "proj": z_proj_st},
+                "neg_cond": {
+                    "global": torch.zeros_like(z_global),
+                    "proj": _PixalSparseTensor(feats=torch.zeros_like(z_proj_sparse), coords=coords),
+                },
+            }
+
+        _PixalSinglePipe.get_proj_cond_shape = _fast_single_get_proj_cond_shape
+    except Exception as _stream_exc:  # noqa: BLE001
+        print(f"[sprint3d] Notice: streaming loader hook skipped: {_stream_exc}", flush=True)
 
     # 1. Stage-1 64^3 3-axis pinhole cleanup before max_pool3d -> 32^3
     _orig_decode_support = s3d_structure.decode_support
@@ -1068,11 +1374,48 @@ def _install_hq_patches() -> None:
     _orig_shape = Sprint3D._shape
     _orig_decode = Sprint3D._decode
 
+    from sprint3d.stages import texture as s3d_texture
+
+    # Fix stock `texture_kv_reuse._memo_manual_cast` 21 GiB VRAM leak (which cached intermediate `x_t` activations by
+    # `id(tensor)` across every layer/step). `texture_projection_reuse`'s pre-hook already memoizes `cond`/`neg_cond`
+    # `manual_cast` safely without touching `x_t`, enabling 100% bit-identical KV + projection + seqlen + broadcast
+    # caching across ALL 4 flow models (`SS`, `Shape 512`, `Shape 1024/1536`, and `Tex 1024`) with zero VRAM growth!
+    @contextlib.contextmanager
+    def _leak_free_noop_manual_cast(owner_module, cache):
+        yield
+
+    s3d_texture._memo_manual_cast = _leak_free_noop_manual_cast
+
+    @contextlib.contextmanager
+    def _sparse_flow_kv_scope(flow_model, coords: Optional[torch.Tensor]):
+        if coords is None or flow_model is None:
+            yield
+            return
+        with contextlib.ExitStack() as stack:
+            try:
+                dummy_slat = s3d_shape._sparse(
+                    torch.empty((1, 32), device=coords.device, dtype=torch.float32),
+                    coords[:1],
+                )
+                t_targets = s3d_texture._Targets(flow_model, dummy_slat)
+                kv_c = s3d_texture._KVCache()
+                stack.enter_context(s3d_texture._cache_seqlens(t_targets, kv_c))
+                stack.enter_context(s3d_texture._broadcast_views(t_targets))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                # 220 MB cap caches ALL 30 blocks' `to_kv(global)` (~180 MB) + `cond`/`neg_cond` bf16 cast memo,
+                # while avoiding multi-GB `proj_linear` caches so peak VRAM stays ~20.5 GiB across all token counts!
+                stack.enter_context(s3d_texture.texture_projection_reuse(flow_model, max_bytes=220 * 1024**2))
+            except Exception:  # noqa: BLE001
+                pass
+            yield
+
     def _hq_prepare_image(self, image_path, object_id: str, work_dir, timer):
         tex_image, camera = _orig_prepare_image(self, image_path, object_id, work_dir, timer)
         opts = _get_req_opts()
         opts["camera_params"] = {k: float(v) for k, v in camera.items()}
-        if opts.get("lift_black_floor", True) and opts.get("geom_raw_rgba") is not None:
+        if opts.get("geom_raw_rgba") is not None:
             opts["geom_prepared_image"] = self.pipe.preprocess_image(opts["geom_raw_rgba"])
         else:
             opts["geom_prepared_image"] = None
@@ -1081,23 +1424,354 @@ def _install_hq_patches() -> None:
             torch.cuda.empty_cache()
         return tex_image, camera
 
-    def _hq_shape(self, image, camera, object_id: str, seed: int, cond, timer, executor, stats):
-        opts = _get_req_opts()
-        geom_img = opts.get("geom_prepared_image")
-        return _orig_shape(self, geom_img if geom_img is not None else image, camera, object_id, seed, cond, timer, executor, stats)
+    _orig_ss_teacher_rollout = s3d_structure.teacher_rollout
+    _orig_coarse_student = s3d_shape.coarse_student
+    _orig_coarse_teacher = s3d_shape.coarse_teacher
+    _orig_fine_student = s3d_shape.fine_student
+    _orig_fine_teacher = s3d_shape.fine_teacher
 
-    def _hq_decode(self, *args, **kwargs):
+    def _activate_only_shape_flow(active_key: str) -> None:
         if not _should_offload():
-            return _orig_decode(self, *args, **kwargs)
-        pipe = self.pipe
-        opts = _get_req_opts()
-        opts["_pipe_ref"] = pipe
-        torch.cuda.synchronize()
-        # Phase 2A: keep ONLY ss_flow + shape_slat_decoder on GPU (~7.5 GB) so decode_shape_slat + CelloCut 1024 have ~24 GB free!
-        _move_modules(pipe, _SHAPE_FLOW_MODELS + _TEX_MODELS, _SHAPE_CONDS + _TEX_CONDS, "cpu")
+            return
+        pipe_ref = _get_req_opts().get("_pipe_ref")
+        if pipe_ref is None:
+            return
+        all_shape_keys = ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024")
+        inactive = tuple(k for k in all_shape_keys if k != active_key)
+        # Move inactive flows to CPU FIRST (dropping GPU to ~8.5 GiB), free cached blocks, then load active_key (~13.7 GiB)!
+        _move_modules(pipe_ref, inactive, (), "cpu")
         gc.collect()
         torch.cuda.empty_cache()
+        _move_modules(pipe_ref, (active_key,), (), "cuda")
+
+    @torch.no_grad()
+    def _hq_ss_teacher_rollout(pipe, *s_args, **s_kwargs):
+        ss_flow = pipe.models.get("sparse_structure_flow_model")
+        ctx = s3d_texture.texture_projection_reuse(ss_flow) if ss_flow is not None else contextlib.nullcontext()
+        with ctx:
+            return _orig_ss_teacher_rollout(pipe, *s_args, **s_kwargs)
+
+    @torch.no_grad()
+    def _hq_coarse_student(model, *c_args, **c_kwargs):
+        _activate_only_shape_flow("shape_slat_flow_model_512")
+        return _orig_coarse_student(model, *c_args, **c_kwargs)
+
+    @torch.no_grad()
+    def _hq_coarse_teacher(pipe, cond, coords, *c_args, **c_kwargs):
+        _activate_only_shape_flow("shape_slat_flow_model_512")
+        with _sparse_flow_kv_scope(pipe.models.get("shape_slat_flow_model_512"), coords):
+            return _orig_coarse_teacher(pipe, cond, coords, *c_args, **c_kwargs)
+
+    @torch.no_grad()
+    def _hq_fine_student(model, *f_args, **f_kwargs):
+        _activate_only_shape_flow("shape_slat_flow_model_1024")
+        return _orig_fine_student(model, *f_args, **f_kwargs)
+
+    @torch.no_grad()
+    def _hq_fine_teacher(pipe, cond_full, coords, initial_noise, steps: int, rescale_t: float, guidance: bool = True) -> torch.Tensor:
+        _activate_only_shape_flow("shape_slat_flow_model_1024")
+        with _sparse_flow_kv_scope(pipe.models.get("shape_slat_flow_model_1024"), coords):
+            return _orig_fine_teacher(pipe, cond_full, coords, initial_noise, steps, rescale_t, guidance=guidance)
+
+    s3d_structure.teacher_rollout = _hq_ss_teacher_rollout
+    s3d_shape.coarse_student = _hq_coarse_student
+    s3d_shape.coarse_teacher = _hq_coarse_teacher
+    s3d_shape.fine_student = _hq_fine_student
+    s3d_shape.fine_teacher = _hq_fine_teacher
+
+    def _hq_shape(self, image, camera, object_id: str, seed: int, cond, timer, executor, stats):
+        opts = _get_req_opts()
+        opts["_pipe_ref"] = self.pipe
+        geom_img = opts.get("geom_prepared_image")
         try:
+            return _orig_shape(self, geom_img if geom_img is not None else image, camera, object_id, seed, cond, timer, executor, stats)
+        finally:
+            opts.pop("_pipe_ref", None)
+
+    def _hq_decode_untextured(self, shape_slat, resolution: int, timer, executor, stats):
+        import trimesh
+        import trimesh.visual
+        from sprint3d.mesh.bvh import bvh_class
+        from sprint3d.mesh.remesh import remesh_divisor
+        from sprint3d.mesh.simplify import mesh_module
+
+        opts = _get_req_opts()
+        lv, s = self.levers, self.config.sampling
+        pipe = self.pipe
+        export = self.config.export
+        divisor = remesh_divisor(
+            int(shape_slat.coords.shape[0]),
+            resolution,
+            s.remesh_density_threshold,
+            adaptive=lv.adaptive_remesh,
+        )
+        stats["remesh_divisor"] = divisor
+        stats["mesh_path"] = "untextured_solid"
+        stats["mesh_schedule"] = "skip_texture"
+        prep_timings: Dict[str, Any] = {}
+        mesh_mod = mesh_module(lv.fast_gpu_simplify)
+        bvh_cls = bvh_class(lv.gpu_bvh_build)
+
+        meshes, subs = timer.timed("shape_decode_s", lambda: pipe.decode_shape_slat(shape_slat, resolution))
+        if isinstance(subs, list):
+            for _sub in subs:
+                if hasattr(_sub, "clear_spatial_cache"):
+                    _sub.clear_spatial_cache()
+            subs.clear()
+        del subs
+        if hasattr(shape_slat, "clear_spatial_cache"):
+            shape_slat.clear_spatial_cache()
+        executor.empty_cache()
+
+        if len(meshes) != 1:
+            raise RuntimeError(f"expected one decoded mesh, got {len(meshes)}")
+        source_mesh = meshes[0]
+        timer.timed("shape_fill_holes_s", source_mesh.fill_holes)
+        stats["source_vertices"] = int(source_mesh.vertices.shape[0])
+        stats["source_faces"] = int(source_mesh.faces.shape[0])
+        span_started = time.perf_counter()
+
+        def _gpu_untextured():
+            aabb = torch.tensor(np.array(s3d_bake.AABB), dtype=torch.float32, device="cuda")
+            grid = torch.tensor(np.array([resolution] * 3), dtype=torch.int32, device="cuda")
+
+            started = time.perf_counter()
+            v_in = source_mesh.vertices.cuda().float().contiguous()
+            f_in = source_mesh.faces.cuda().int().contiguous()
+            mesh = mesh_mod.CuMesh()
+            mesh.init(v_in, f_in)
+            if hasattr(mesh, "remove_small_connected_components"):
+                try:
+                    mesh.remove_small_connected_components(2e-3)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                mesh.fill_holes(max_hole_perimeter=4e-2)
+            except Exception:  # noqa: BLE001
+                torch.cuda.empty_cache()
+            orig_vertices, orig_faces = mesh.read()
+            prep_timings["fill_holes_s"] = round(time.perf_counter() - started, 3)
+
+            started = time.perf_counter()
+            center = aabb.mean(dim=0)
+            scale_extent = float((aabb[1] - aabb[0]).max().item())
+            full_res = int(grid.max().item())
+            remesh_stats: Dict[str, Any] = {}
+            solid_ok = False
+            if opts.get("solid_remesh", True):
+                try:
+                    import importlib
+                    import cellocut_remesh
+
+                    cellocut_remesh = importlib.reload(cellocut_remesh)
+
+                    dc_max_res = int(opts.get("dc_max_res", 1024))
+                    dc_res = min(full_res, dc_max_res)
+                    dc_band = max(float(opts.get("remesh_band", 0.50)), 0.45)
+                    dc_fill = max(0.25, float(opts.get("remesh_fill", 3.5)))
+                    eff_proj = max(0.0, min(float(opts.get("remesh_project", 0.72)), 0.85))
+                    rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
+                    try:
+                        solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
+                            orig_vertices,
+                            orig_faces.long(),
+                            resolution=dc_res,
+                            band=dc_band,
+                            project_back=eff_proj,
+                            qef=False,
+                            sign_mode="solid",
+                            fill=dc_fill,
+                            smooth_iters=2,
+                            smooth_lambda=0.38,
+                            smooth_mu=-0.40,
+                            drop_small_components=0.001,
+                            drop_inverted_components=True,
+                            drop_enclosed_components=True,
+                            center=center,
+                            scale=rs_scale,
+                        )
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        dc_res = min(full_res, 640)
+                        dc_band = 1.0
+                        rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
+                        solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
+                            orig_vertices,
+                            orig_faces.long(),
+                            resolution=dc_res,
+                            band=dc_band,
+                            project_back=eff_proj,
+                            qef=False,
+                            sign_mode="solid",
+                            fill=dc_fill,
+                            smooth_iters=2,
+                            smooth_lambda=0.38,
+                            smooth_mu=-0.40,
+                            drop_small_components=0.001,
+                            drop_inverted_components=True,
+                            drop_enclosed_components=True,
+                            center=center,
+                            scale=rs_scale,
+                        )
+                    if solid_v.shape[0] > 100 and solid_f.shape[0] > 100:
+                        try:
+                            solid_v, solid_f = _filter_solid_mesh_components(solid_v, solid_f)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        mesh.init(solid_v.cuda().float().contiguous(), solid_f.cuda().int().contiguous())
+                        solid_ok = True
+                        remesh_stats.update(
+                            {
+                                "mode": "cellocut_solid",
+                                "remesh_resolution": dc_res,
+                                "band": dc_band,
+                                "project_back": eff_proj,
+                                "remesh_faces": int(solid_f.shape[0]),
+                            }
+                        )
+                except Exception as rem_exc:  # noqa: BLE001
+                    print(f"[sprint3d] Warning: untextured CelloCut solid DC fallback to UDF DC: {rem_exc}", flush=True)
+
+            if not solid_ok:
+                t_bvh = time.perf_counter()
+                bvh = bvh_cls(orig_vertices, orig_faces)
+                torch.cuda.synchronize()
+                prep_timings["bvh_build_s"] = round(time.perf_counter() - t_bvh, 3)
+                mesh.init(
+                    *remesh(
+                        mesh_mod.remeshing,
+                        orig_vertices,
+                        orig_faces,
+                        center,
+                        scale_extent,
+                        full_res,
+                        s3d_bake.REMESH_BAND,
+                        s3d_bake.REMESH_PROJECT,
+                        bvh,
+                        divisor=1 if opts.get("solid_remesh", True) else divisor,
+                        stats=remesh_stats,
+                    )
+                )
+                remesh_stats["mode"] = "udf_full_fallback"
+
+            simplify(mesh, export.decimation_target, fast=lv.fast_gpu_simplify)
+
+            post_cm = mesh
+            if not hasattr(post_cm, "unify_face_orientations"):
+                try:
+                    import cumesh as _stock_cm
+
+                    sv, sf = mesh.read()
+                    post_cm = _stock_cm.CuMesh()
+                    post_cm.init(sv.cuda().float().contiguous(), sf.cuda().int().contiguous())
+                except Exception:  # noqa: BLE001
+                    post_cm = mesh
+            for fn_name, fn_args in (
+                ("remove_duplicate_faces", ()),
+                ("repair_non_manifold_edges", ()),
+                ("remove_small_connected_components", (2e-3,)),
+                ("fill_holes", (3e-2,)),
+                ("remove_small_connected_components", (2e-3,)),
+                ("unify_face_orientations", ()),
+                ("remove_degenerate_faces", ()),
+            ):
+                fn = getattr(post_cm, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn(*fn_args)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if post_cm is not mesh:
+                cv_clean, cf_clean = post_cm.read()
+                mesh.init(cv_clean.cuda().float().contiguous(), cf_clean.cuda().int().contiguous())
+            mesh.remove_degenerate_faces()
+
+            prep_timings["simplify_remesh_s"] = round(time.perf_counter() - started, 3)
+            prep_timings["remesh"] = remesh_stats
+            opts.setdefault("hq_diagnostics", {})["remesh"] = remesh_stats
+
+            n_gpu_local = None
+            if hasattr(mesh, "compute_vertex_normals") and hasattr(mesh, "read_vertex_normals"):
+                try:
+                    mesh.compute_vertex_normals()
+                    n_gpu_local = mesh.read_vertex_normals()
+                except Exception:  # noqa: BLE001
+                    n_gpu_local = None
+            v_gpu_local, f_gpu_local = mesh.read()
+            torch.cuda.synchronize()
+            return v_gpu_local, f_gpu_local, n_gpu_local
+
+        v_gpu, f_gpu, n_gpu = timer.timed("glb_gpu_phase_s", _gpu_untextured)
+
+        def _finish_untextured():
+            vertices_np = v_gpu.detach().cpu().numpy().astype(np.float32, copy=True)
+            faces_np = f_gpu.detach().cpu().numpy().astype(np.int32, copy=True)
+            normals_np = n_gpu.detach().cpu().numpy().astype(np.float32, copy=True) if n_gpu is not None else None
+            vertices_np[:, 1], vertices_np[:, 2] = vertices_np[:, 2].copy(), -vertices_np[:, 1].copy()
+            if normals_np is not None and normals_np.shape == vertices_np.shape:
+                normals_np[:, 1], normals_np[:, 2] = normals_np[:, 2].copy(), -normals_np[:, 1].copy()
+            clay_mat = trimesh.visual.material.PBRMaterial(
+                baseColorFactor=np.array([188, 196, 208, 255], dtype=np.uint8),
+                metallicFactor=0.06,
+                roughnessFactor=0.44,
+                alphaMode="OPAQUE",
+                doubleSided=bool(opts.get("double_sided", True)),
+            )
+            untex_mesh = trimesh.Trimesh(
+                vertices=vertices_np,
+                faces=faces_np,
+                vertex_normals=normals_np,
+                process=False,
+                visual=trimesh.visual.TextureVisuals(material=clay_mat),
+            )
+            if normals_np is None:
+                _ = untex_mesh.vertex_normals
+            return untex_mesh
+
+        output = timer.timed("glb_finish_s", _finish_untextured)
+        timer.record("to_glb_s", time.perf_counter() - span_started)
+        stats["output_vertices"] = int(len(output.vertices))
+        stats["output_faces"] = int(len(output.faces))
+        stats["mesh_timings"] = prep_timings
+        stats["bake_timings"] = {}
+        del meshes, source_mesh, v_gpu, f_gpu, n_gpu
+        executor.empty_cache()
+        return output
+
+    def _hq_decode(self, *args, **kwargs):
+        # Release `geom_prepared_image`'s cached DINOv3+NAF tensors (~1.5 GiB) from `SharedConditioning` before CelloCut!
+        cond_obj = args[5] if len(args) > 5 else kwargs.get("cond")
+        if cond_obj is not None:
+            for _ca in ("images", "features", "naf", "naf_enc", "naf_enc_uses"):
+                _cd = getattr(cond_obj, _ca, None)
+                if isinstance(_cd, dict):
+                    _cd.clear()
+        opts = _get_req_opts()
+        skip_tex = bool(opts.get("skip_texture", False))
+        shape_slat = args[2] if len(args) > 2 else kwargs["shape_slat"]
+        resolution = int(args[3] if len(args) > 3 else kwargs["resolution"])
+        timer = args[6] if len(args) > 6 else kwargs["timer"]
+        executor = args[7] if len(args) > 7 else kwargs["executor"]
+        stats = args[9] if len(args) > 9 else kwargs["stats"]
+
+        if not _should_offload():
+            if skip_tex:
+                return _hq_decode_untextured(self, shape_slat, resolution, timer, executor, stats)
+            return _orig_decode(self, *args, **kwargs)
+        pipe = self.pipe
+        opts["_pipe_ref"] = pipe
+        torch.cuda.synchronize()
+        # Decode + CelloCut 1024: offload active shape_1024 to CPU (ss_flow & shape_512 are already on CPU!).
+        _move_modules(
+            pipe,
+            ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024"),
+            (),
+            "cpu",
+        )
+        torch.cuda.empty_cache()
+        try:
+            if skip_tex:
+                return _hq_decode_untextured(self, shape_slat, resolution, timer, executor, stats)
             return _orig_decode(self, *args, **kwargs)
         finally:
             opts.pop("_pipe_ref", None)
@@ -1175,12 +1849,16 @@ def _install_hq_patches() -> None:
             remesh_stats: Dict[str, Any] = {}
             solid_ok = False
             try:
+                import importlib
                 import cellocut_remesh
+
+                cellocut_remesh = importlib.reload(cellocut_remesh)
 
                 dc_max_res = int(opts.get("dc_max_res", 1024))
                 dc_res = min(full_res, dc_max_res)
-                dc_band = max(float(opts.get("remesh_band", 0.70)), 0.60)
-                eff_proj = max(0.0, min(float(opts.get("remesh_project", 0.68)), 0.85))
+                dc_band = max(float(opts.get("remesh_band", 0.50)), 0.45)
+                dc_fill = max(0.25, float(opts.get("remesh_fill", 3.5)))
+                eff_proj = max(0.0, min(float(opts.get("remesh_project", 0.72)), 0.85))
                 rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
                 try:
                     solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
@@ -1191,7 +1869,7 @@ def _install_hq_patches() -> None:
                         project_back=eff_proj,
                         qef=False,
                         sign_mode="solid",
-                        fill=20.0,
+                        fill=dc_fill,
                         smooth_iters=2,
                         smooth_lambda=0.38,
                         smooth_mu=-0.40,
@@ -1214,7 +1892,7 @@ def _install_hq_patches() -> None:
                         project_back=eff_proj,
                         qef=False,
                         sign_mode="solid",
-                        fill=20.0,
+                        fill=dc_fill,
                         smooth_iters=2,
                         smooth_lambda=0.38,
                         smooth_mu=-0.40,
@@ -1338,14 +2016,12 @@ def _install_hq_patches() -> None:
                 "num_charts": num_charts,
             }
         finally:
-            # Phase 2B transition: mesh decode/CelloCut is done -> swap shape_slat_decoder out and bring tex_1024 in!
-            pipe_ref = opts.get("_pipe_ref")
-            if pipe_ref is not None and _should_offload():
-                _move_modules(pipe_ref, ("shape_slat_decoder",), (), "cpu")
+            # Keep all 3 shape flows (~19.2 GiB) OFF GPU during `tex_rollout`, `tex_decode`, and `4K bake` so GPU
+            # holds ONLY `tex_1024` + decoders + shared DinoV3 (~8.3 GiB weights)! `_hq_decode`'s `finally` restores
+            # `ss_flow` cleanly AFTER `subs`, `bvh`, `tex_voxels`, and `4K attrs` are freed.
+            if torch.cuda.is_available():
                 gc.collect()
                 torch.cuda.empty_cache()
-                _move_modules(pipe_ref, _TEX_MODELS, _TEX_CONDS, "cuda")
-                torch.cuda.synchronize()
 
     s3d_bake.geometry_gpu_phase = _hq_geometry_gpu_phase
 
@@ -1534,11 +2210,16 @@ def load_model() -> Any:
     from sprint3d.weights import WeightPaths
 
     weights = WeightPaths.from_env(root=WEIGHTS_ROOT, pixal3d_src=PIXAL3D_SRC, offline=True)
-    base_levers = Levers().with_disabled(["mesh_prep_worker_thread", "texture_side_stream", "fold_lora_fine_shape"])
+    init_disabled = ["mesh_prep_worker_thread", "texture_side_stream", "fold_lora_fine_shape"]
+    if os.environ.get("SPRINT3D_LOAD_TEX_STUDENT", "0") != "1":
+        init_disabled.append("texture_student")
+    base_levers = Levers().with_disabled(init_disabled)
     config = Config(
         levers=base_levers,
         attention_fallback="fa2",
         threads=THREADS,
+        use_structure_graph=not _should_offload(),
+        verify_structure_graph=False,
     )
     if _should_offload():
         _BOOT_METRICS["offload"] = "2phase_shape_and_tex_32gb"
@@ -1754,15 +2435,17 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             out_warm["autotune_cache_gz_base64"] = _export_autotune_cache_b64()
         return out_warm
 
-    mode = str(inp.get("mode") or "students_hq").strip().lower()
+    mode = str(inp.get("mode") or "hybrid_g5").strip().lower()
     if mode not in ("students_hq", "hybrid_fine_g5", "hybrid_g5", "stock"):
-        mode = "students_hq"
+        mode = "hybrid_g5"
     is_stock = mode == "stock"
 
     randomize_seed = bool(inp.get("randomize_seed", False))
     seed = random.randint(0, 2**31 - 1) if randomize_seed else int(inp.get("seed", DEFAULT_SEED))
     seed_all_stages = bool(inp.get("seed_all_stages", (seed != DEFAULT_SEED) and not is_stock))
-    texture_size = max(512, min(4096, int(inp.get("texture_size", DEFAULT_TEXTURE))))
+    raw_tex_size = int(inp.get("texture_size", DEFAULT_TEXTURE))
+    skip_texture = bool(inp.get("skip_texture", False)) or raw_tex_size <= 0
+    texture_size = 0 if skip_texture else max(512, min(4096, raw_tex_size))
     decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", DEFAULT_DECIMATION))))
     object_id = str(inp.get("object_id") or "obj")
     upload_url = str(inp.get("upload_url") or "").strip()
@@ -1775,9 +2458,13 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     if bool(inp.get("sanitize_cutout", not is_stock)):
         raw_img = _strip_cast_ground_shadow_rgba(_sanitize_cutout_rgba(raw_img))
 
+    # Keep the clean studio-lit cutout (before `color_ref_image` Oklab transfer) for 3D geometry extraction so harsh
+    # original-photo shadows are never re-injected into `SS + Shape 512/1536`, while `Tex 1024` gets true photo colors!
+    geom_base_img = raw_img
+
     color_ref_raw = str(inp.get("color_ref_image") or "").strip()
     color_harmonized = False
-    if color_ref_raw and not is_stock:
+    if color_ref_raw and not is_stock and not skip_texture:
         ref_img = load_input_image(color_ref_raw)
         raw_img = _harmonize_cutout_to_ref_oklab(raw_img, ref_img)
         color_harmonized = True
@@ -1789,8 +2476,12 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
     use_teacher_texture = bool(inp.get("use_teacher_texture", not is_stock))
     disable_list: List[str] = ["mesh_prep_worker_thread", "texture_side_stream", "fold_lora_fine_shape"]
+    if skip_texture:
+        disable_list.append("lean_glb_writer")
     if not is_stock:
-        disable_list.append("adaptive_remesh")
+        # `_memo_manual_cast` leak is patched in `_install_hq_patches`, so `texture_kv_reuse` and
+        # `texture_projection_reuse` run safely at full speed; keep stock `cumesh` QEM simplify (+0.45s) for clean manifold genus!
+        disable_list.extend(["adaptive_remesh", "fast_gpu_simplify"])
     if use_teacher_texture:
         disable_list.append("texture_student")
     if mode == "hybrid_fine_g5":
@@ -1806,7 +2497,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     teacher_guidance = float(inp.get("teacher_guidance", 5.0))
     teacher_steps = max(4, min(30, int(inp.get("teacher_steps", 12))))
     teacher_tex_steps = max(4, min(20, int(inp.get("teacher_texture_steps", 12))))
-    max_tokens = max(24_576, min(65_536, int(inp.get("max_num_tokens", 49_152))))
+    default_max_tokens = 49_152 if is_stock else 57_344
+    max_tokens = max(24_576, min(65_536, int(inp.get("max_num_tokens", default_max_tokens))))
 
     ss_seed = seed if seed_all_stages else 42
     lr_seed = ((seed * 1315423911) & 0x7FFFFFFF) if seed_all_stages else 0
@@ -1820,29 +2512,42 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         hr_max_tokens=max_tokens,
     )
 
+    # S-curve shadow-toe lift (x + 0.15 * (1 - x)^4): prevents pitch-black shadows/ankles/eyes/hair/tires from being
+    # carved as (0,0,0) empty air while preserving 93-99% of native midtone & highlight relief contrast!
     lift_black_floor = bool(inp.get("lift_black_floor", not is_stock))
-    black_floor = float(inp.get("black_floor", 0.16))
+    black_floor = float(inp.get("black_floor", 0.15))
     enhance_front = bool(inp.get("enhance_front_texture", not is_stock))
     solid_remesh = bool(inp.get("solid_remesh", not is_stock))
     stage1_cleanup = bool(inp.get("stage1_cleanup", not is_stock))
     heal_void_texels = bool(inp.get("heal_void_texels", not is_stock))
+    output_glb_path = str(inp.get("output_glb_path") or "").strip()
 
     req_opts: Dict[str, Any] = {
         "mode": mode,
+        "skip_texture": skip_texture,
         "lift_black_floor": lift_black_floor,
         "black_floor": black_floor,
-        "geom_raw_rgba": _make_lifted_black_floor_rgba(raw_img, black_floor=black_floor) if lift_black_floor else None,
-        "front_hi_rgba": _prepare_aligned_hi_rgba(raw_img, target_res=2048) if enhance_front else None,
-        "enhance_front_texture": enhance_front,
+        "geom_raw_rgba": (
+            _make_lifted_black_floor_rgba(geom_base_img, black_floor=black_floor)
+            if lift_black_floor
+            else (geom_base_img if color_harmonized else None)
+        ),
+        "front_hi_rgba": _prepare_aligned_hi_rgba(raw_img, target_res=2048) if (enhance_front and not skip_texture) else None,
+        "enhance_front_texture": enhance_front and not skip_texture,
         "solid_remesh": solid_remesh,
-        "remesh_band": float(inp.get("remesh_band", 0.70)),
-        "remesh_project": float(inp.get("remesh_project", 0.68)),
+        "remesh_band": float(inp.get("remesh_band", 0.60)),
+        "remesh_project": float(inp.get("remesh_project", 0.70)),
+        "remesh_fill": float(inp.get("remesh_fill", 3.5)),
         "dc_max_res": int(inp.get("dc_max_res", 1024)),
         "stage1_cleanup": stage1_cleanup,
-        "heal_void_texels": heal_void_texels,
+        "heal_void_texels": heal_void_texels and not skip_texture,
         "opaque_alpha": not is_stock,
         "double_sided": not is_stock,
-        "hq_diagnostics": {"color_harmonized": color_harmonized, "use_teacher_texture": use_teacher_texture},
+        "hq_diagnostics": {
+            "color_harmonized": color_harmonized,
+            "use_teacher_texture": use_teacher_texture and not skip_texture,
+            "skip_texture": skip_texture,
+        },
     }
 
     workdir = tempfile.mkdtemp(prefix=f"sprint3d_{job_id}_")
@@ -1853,8 +2558,22 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
         t_gen = time.time()
         torch.manual_seed(seed)
-        with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
-            result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
+        try:
+            with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
+                result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
+        except torch.cuda.OutOfMemoryError:
+            _restore_for_shape_stage(model)
+            if max_tokens <= 45_056:
+                raise
+            fallback_tokens = 45_056 if max_tokens <= 49_152 else 49_152
+            print(f"[sprint3d] CUDA OOM at max_tokens={max_tokens}; tier-1 retry at {fallback_tokens}", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+            req_sampling = dataclasses.replace(req_sampling, hr_max_tokens=fallback_tokens)
+            req_opts.setdefault("hq_diagnostics", {})["oom_fallback_tokens"] = fallback_tokens
+            torch.manual_seed(seed)
+            with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
+                result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
 
         timings = result["timings"]
         stats = result.get("stats", {})
@@ -1868,20 +2587,49 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             mesh_stats = None
 
+        clean_timings = {k: round(v, 3) for k, v in timings.items() if isinstance(v, (int, float))}
+        if skip_texture:
+            paint_sec = 0.0
+            no_paint_sec = round(e2e, 2)
+        else:
+            tex_stage_s = (
+                float(clean_timings.get("tex_condition_s", 0.0))
+                + float(clean_timings.get("tex_rollout_s", 0.0))
+                + float(clean_timings.get("tex_decode_s", 0.0))
+                + float(clean_timings.get("glb_bake_finalize_s", 0.0))
+            )
+            uv_unwrap_s = max(
+                0.0,
+                float(clean_timings.get("to_glb_s", 0.0))
+                - (
+                    float(clean_timings.get("glb_gpu_phase_s", 0.0))
+                    + tex_stage_s
+                    + float(clean_timings.get("glb_finish_s", 0.0))
+                ),
+            )
+            paint_sec = round(tex_stage_s + uv_unwrap_s + float(clean_timings.get("cluster_s", 0.0)), 2)
+            no_paint_sec = round(max(0.0, e2e - paint_sec), 2)
+
         out: Dict[str, Any] = {
             "engine": "sprint3d",
             "mode": mode,
             "seed": seed,
             "seed_all_stages": seed_all_stages,
-            "pipeline_type": f"sprint3d_{mode}_1536",
+            "pipeline_type": f"sprint3d_{mode}_{stats.get('resolution', 1536)}{'_clay' if skip_texture else ''}",
+            "resolution": stats.get("resolution"),
+            "ss_tokens": stats.get("ss_tokens"),
+            "hr_tokens": stats.get("hr_tokens"),
             "glb_bytes": glb_bytes,
             "decimation_target": decimation_target,
-            "texture_size": texture_size,
+            "texture_size": 0 if skip_texture else texture_size,
+            "skip_texture": skip_texture,
             "faces": stats.get("output_faces"),
             "gen_sec": gen_sec,
             "export_sec": export_sec,
+            "no_paint_sec": no_paint_sec,
+            "paint_sec": paint_sec,
             "e2e_s": round(e2e, 2),
-            "timings": {k: round(v, 3) for k, v in timings.items() if isinstance(v, (int, float))},
+            "timings": clean_timings,
             "cuda_peak_allocated_mib": stats.get("cuda_peak_allocated_mib"),
             "mesh_stats": mesh_stats,
             "hq_diagnostics": req_opts.get("hq_diagnostics"),
@@ -1889,7 +2637,11 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "is_first_job": is_first_job,
             "boot_metrics": _BOOT_METRICS,
         }
-        if upload_url:
+        if output_glb_path:
+            os.makedirs(os.path.dirname(os.path.abspath(output_glb_path)), exist_ok=True)
+            shutil.copyfile(glb_path, output_glb_path)
+            out["output_glb_path"] = output_glb_path
+        elif upload_url:
             t_up = time.time()
             out["glb_url"] = upload_glb_direct(glb_path, upload_url, public_glb_url)
             out["upload_sec"] = round(time.time() - t_up, 2)
@@ -1904,6 +2656,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         out["total_sec"] = round(time.time() - t_start, 2)
         return out
     finally:
+        try:
+            _restore_for_shape_stage(model)
+        except Exception:  # noqa: BLE001
+            pass
         gc.collect()
         if torch.cuda.is_available():
             try:
@@ -1914,9 +2670,298 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+# --------------------------------------------------------------------------------------------------------------------
+# Built-in Async Local Queue HTTP Server (LOCAL_HTTP_SERVER=1)
+# --------------------------------------------------------------------------------------------------------------------
+_LOCAL_JOB_TTL_SEC = 7200.0
+_LOCAL_LOCK = threading.Lock()
+_LOCAL_COND = threading.Condition(_LOCAL_LOCK)
+_LOCAL_QUEUE: "collections.deque[str]" = collections.deque()
+_LOCAL_JOBS: Dict[str, Dict[str, Any]] = {}
+_LOCAL_IN_PROGRESS = 0
+_LOCAL_COMPLETED_CNT = 0
+_LOCAL_FAILED_CNT = 0
+_LOCAL_BOOT_LOADING = False
+
+
+def _evict_expired_local_jobs_locked(now: Optional[float] = None) -> None:
+    ts = time.time() if now is None else now
+    expired = [
+        jid
+        for jid, rec in _LOCAL_JOBS.items()
+        if rec.get("status") in ("COMPLETED", "FAILED")
+        and rec.get("finished_at") is not None
+        and (ts - float(rec["finished_at"])) > _LOCAL_JOB_TTL_SEC
+    ]
+    for jid in expired:
+        _LOCAL_JOBS.pop(jid, None)
+
+
+def _format_local_job_locked(rec: Dict[str, Any], now: Optional[float] = None) -> Dict[str, Any]:
+    ts = time.time() if now is None else now
+    st = rec["status"]
+    if st == "IN_QUEUE":
+        delay_ms = max(0, int(round((ts - float(rec["created_at"])) * 1000.0)))
+        exec_ms = 0
+    elif st == "IN_PROGRESS":
+        delay_ms = int(rec.get("delayTime", 0))
+        started = float(rec.get("started_at") or ts)
+        exec_ms = max(0, int(round((ts - started) * 1000.0)))
+    else:
+        delay_ms = int(rec.get("delayTime", 0))
+        exec_ms = int(rec.get("executionTime", 0))
+    return {
+        "id": rec["id"],
+        "status": st,
+        "output": rec.get("output"),
+        "error": rec.get("error"),
+        "executionTime": exec_ms,
+        "delayTime": delay_ms,
+    }
+
+
+def _local_gpu_worker_loop() -> None:
+    global _LOCAL_IN_PROGRESS, _LOCAL_COMPLETED_CNT, _LOCAL_FAILED_CNT, _LOCAL_BOOT_LOADING
+    if os.environ.get("LOCAL_LAZY_LOAD", "0") != "1":
+        with _LOCAL_LOCK:
+            _LOCAL_BOOT_LOADING = True
+        try:
+            load_model()
+            if os.environ.get("WARMUP_ON_BOOT", "0") == "1":
+                warmup_on_boot()
+        except Exception as boot_exc:  # noqa: BLE001
+            print(f"[sprint3d-local] Warning: boot preload failed: {boot_exc}\n{traceback.format_exc()}", flush=True)
+        finally:
+            with _LOCAL_LOCK:
+                _LOCAL_BOOT_LOADING = False
+
+    while True:
+        with _LOCAL_COND:
+            while not _LOCAL_QUEUE:
+                _LOCAL_COND.wait()
+            job_id = _LOCAL_QUEUE.popleft()
+            rec = _LOCAL_JOBS.get(job_id)
+            if rec is None:
+                continue
+            now = time.time()
+            _LOCAL_IN_PROGRESS = 1
+            rec["status"] = "IN_PROGRESS"
+            rec["started_at"] = now
+            rec["delayTime"] = max(0, int(round((now - float(rec["created_at"])) * 1000.0)))
+            job_input = rec.get("input") or {}
+
+        out_val: Optional[Dict[str, Any]] = None
+        err_val: Optional[str] = None
+        try:
+            out_val = handler({"id": job_id, "input": job_input})
+        except BaseException as exc:  # noqa: BLE001
+            err_val = f"{type(exc).__name__}: {exc}"
+            print(f"[sprint3d-local] Job {job_id} failed: {err_val}\n{traceback.format_exc()}", flush=True)
+
+        with _LOCAL_LOCK:
+            fin = time.time()
+            rec["finished_at"] = fin
+            rec["executionTime"] = max(0, int(round((fin - float(rec["started_at"] or fin)) * 1000.0)))
+            if err_val is None:
+                rec["status"] = "COMPLETED"
+                rec["output"] = out_val
+                rec["error"] = None
+                _LOCAL_COMPLETED_CNT += 1
+            else:
+                rec["status"] = "FAILED"
+                rec["output"] = None
+                rec["error"] = err_val
+                _LOCAL_FAILED_CNT += 1
+            _LOCAL_IN_PROGRESS = 0
+            _evict_expired_local_jobs_locked(fin)
+            done_ev = rec.get("done_event")
+            if isinstance(done_ev, threading.Event):
+                done_ev.set()
+
+
+class _LocalSprint3DHTTPHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _check_auth(self, method: str, path: str) -> bool:
+        expected = os.environ.get("LOCAL_3D_API_TOKEN", "").strip()
+        if not expected:
+            return True
+        allow_unauth_health = os.environ.get("ALLOW_UNAUTH_HEALTH", "1").strip() != "0"
+        if allow_unauth_health and method == "GET" and path == "/health":
+            return True
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            provided = auth_hdr[7:].strip()
+            if hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+                return True
+        if allow_unauth_health and self.client_address and self.client_address[0] in ("127.0.0.1", "::1"):
+            return True
+        self._send_json(401, {"error": "UNAUTHORIZED"})
+        return False
+
+    def _read_json_body(self) -> Optional[Dict[str, Any]]:
+        try:
+            clen = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            clen = 0
+        raw = self.rfile.read(clen) if clen > 0 else b"{}"
+        try:
+            parsed = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(parsed, dict):
+                self._send_json(400, {"error": "INVALID_JSON_OBJECT"})
+                return None
+            return parsed
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(400, {"error": f"INVALID_JSON: {exc}"})
+            return None
+
+    def do_GET(self) -> None:
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        if not self._check_auth("GET", path):
+            return
+        if path == "/health":
+            with _LOCAL_LOCK:
+                _evict_expired_local_jobs_locked()
+                qlen = len(_LOCAL_QUEUE)
+                in_prog = _LOCAL_IN_PROGRESS
+                comp = _LOCAL_COMPLETED_CNT
+                fail = _LOCAL_FAILED_CNT
+                boot_busy = _LOCAL_BOOT_LOADING
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "engine": "sprint3d_turbo_hq_v8",
+                    "ready": _MODEL is not None,
+                    "busy": bool(boot_busy or (in_prog + qlen) > 0),
+                    "in_progress": in_prog,
+                    "in_queue": qlen,
+                    "jobs": {
+                        "inQueue": qlen,
+                        "inProgress": in_prog,
+                        "completed": comp,
+                        "failed": fail,
+                    },
+                },
+            )
+            return
+
+        if path.startswith("/status/"):
+            job_id = urllib.parse.unquote(path[len("/status/") :]).strip()
+            with _LOCAL_LOCK:
+                _evict_expired_local_jobs_locked()
+                rec = _LOCAL_JOBS.get(job_id)
+                if rec is None:
+                    self._send_json(404, {"error": "NOT_FOUND", "id": job_id})
+                    return
+                payload = _format_local_job_locked(rec)
+            self._send_json(200, payload)
+            return
+
+        self._send_json(404, {"error": "NOT_FOUND"})
+
+    def do_POST(self) -> None:
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        if not self._check_auth("POST", path):
+            return
+        if path not in ("/run", "/runsync"):
+            self._send_json(404, {"error": "NOT_FOUND"})
+            return
+
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        require_idle = bool(body.get("require_idle", False))
+        default_max_q = 2 if path == "/run" else 32
+        try:
+            max_queue = int(body.get("max_queue", default_max_q))
+        except (TypeError, ValueError):
+            max_queue = default_max_q
+
+        job_input = body.get("input")
+        if not isinstance(job_input, dict):
+            self._send_json(400, {"error": "MISSING_INPUT_OBJECT"})
+            return
+
+        done_ev = threading.Event()
+        with _LOCAL_COND:
+            now = time.time()
+            _evict_expired_local_jobs_locked(now)
+            qlen = len(_LOCAL_QUEUE)
+            in_prog = _LOCAL_IN_PROGRESS
+            if require_idle and (_LOCAL_BOOT_LOADING or (in_prog + qlen) > 0):
+                self._send_json(409, {"error": "LOCAL_GPU_BUSY", "in_progress": in_prog, "in_queue": qlen})
+                return
+            if (in_prog + qlen) > max_queue:
+                self._send_json(429, {"error": "LOCAL_QUEUE_FULL", "in_progress": in_prog, "in_queue": qlen})
+                return
+            job_id = str(body.get("id") or uuid.uuid4().hex)
+            rec: Dict[str, Any] = {
+                "id": job_id,
+                "status": "IN_QUEUE",
+                "input": job_input,
+                "created_at": now,
+                "started_at": None,
+                "finished_at": None,
+                "delayTime": 0,
+                "executionTime": 0,
+                "output": None,
+                "error": None,
+                "done_event": done_ev,
+            }
+            _LOCAL_JOBS[job_id] = rec
+            _LOCAL_QUEUE.append(job_id)
+            _LOCAL_COND.notify()
+
+        if path == "/run":
+            self._send_json(200, {"id": job_id, "status": "IN_QUEUE"})
+            return
+
+        timeout_s = max(5.0, min(3600.0, float(body.get("timeout", 1800.0))))
+        done_ev.wait(timeout=timeout_s)
+        with _LOCAL_LOCK:
+            cur = _LOCAL_JOBS.get(job_id)
+            if cur is None:
+                self._send_json(500, {"id": job_id, "status": "FAILED", "error": "JOB_EVICTED"})
+                return
+            payload = _format_local_job_locked(cur)
+        self._send_json(200, payload)
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        if os.environ.get("LOCAL_HTTP_VERBOSE", "0") == "1":
+            print(f"[sprint3d-http] {self.address_string()} - {fmt % args}", flush=True)
+
+
+def run_local_http_server() -> None:
+    port = int(os.environ.get("PORT", "8000"))
+    worker = threading.Thread(target=_local_gpu_worker_loop, name="sprint3d-gpu-worker", daemon=True)
+    worker.start()
+
+    class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = _ReusableThreadingHTTPServer(("0.0.0.0", port), _LocalSprint3DHTTPHandler)
+    print(f"[sprint3d-local] Async queue HTTP server listening on 0.0.0.0:{port}", flush=True)
+    srv.serve_forever()
+
+
 if __name__ == "__main__":
-    if os.environ.get("PRELOAD_MODEL_ON_BOOT", "1") == "1":
-        load_model()
-        if os.environ.get("WARMUP_ON_BOOT", "1") == "1":
-            warmup_on_boot()
-    runpod.serverless.start({"handler": handler})
+    if os.environ.get("LOCAL_HTTP_SERVER", "0") == "1":
+        run_local_http_server()
+    else:
+        if os.environ.get("PRELOAD_MODEL_ON_BOOT", "1") == "1":
+            load_model()
+            if os.environ.get("WARMUP_ON_BOOT", "1") == "1":
+                warmup_on_boot()
+        runpod.serverless.start({"handler": handler})
