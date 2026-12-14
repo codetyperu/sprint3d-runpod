@@ -38,8 +38,7 @@ WORKDIR /opt/sprint3d
 # NOTE: the last block of install.sh ("PYCHECK") imports flex_gemm, whose triton kernels need a GPU driver at import
 # time; the RunPod builder has no GPU ("0 active drivers"), so that final self-check is cut out here (build #1 failed on it
 # after all packages had been installed successfully). The imports are verified at worker start instead.
-RUN git config --global url."https://github.com/eigen-mirror/eigen".insteadOf "https://gitlab.com/libeigen/eigen" \
-    && sed -i '/^"$PY" - <<.PYCHECK.$/,/^PYCHECK$/c\true' env/install.sh \
+RUN sed -i '/^"$PY" - <<.PYCHECK.$/,/^PYCHECK$/c\true' env/install.sh \
     && ! grep -q PYCHECK env/install.sh \
     && PATH=${CONDA_DIR}/bin:$PATH bash env/install.sh \
     && ${CONDA_DIR}/bin/conda clean -afy \
@@ -55,8 +54,7 @@ RUN python -m pip install --no-deps "triton==3.4.0" \
     && (python -m pip install -c /tmp/constraints.txt runpod hf_transfer \
         || python -m pip install --no-deps runpod hf_transfer aiohttp aiohttp-retry backoff requests tomli tomlkit \
               tqdm-loggable py-cpuinfo prettytable colorama paramiko cryptography urllib3 watchdog boto3 click) \
-    && python -m pip install --no-deps comfy-kitchen \
-    && python -c "import runpod, torch, comfy_kitchen; print('imports ok (GPU-free subset)', torch.__version__)" \
+    && python -c "import runpod, torch; print('imports ok (GPU-free subset)', torch.__version__)" \
     && rm -f /tmp/constraints.txt
 
 # Weights that are baked into the image (small, public, sha256-checked by download_weights.py):
@@ -77,17 +75,17 @@ RUN python -c "import json, torch; src = {s['name']: s for s in json.load(open('
 RUN python /opt/sprint3d/scripts/download_weights.py --only students --root ${SPRINT3D_WEIGHTS} \
     && rm -rf ${SPRINT3D_WEIGHTS}/students/.cache /root/.cache/huggingface
 
-# Upgrade third_party/Pixal3D with TencentARC/Pixal3D@f7cf384 Multi-View pipeline & DinoV3ProjMultiViewFeatureExtractor
-COPY pixal3d_mv_overlay/ /opt/sprint3d/third_party/Pixal3D/
-
-# In-container Node 22 + external native/WASM deps for glb_postprocess_cli.cjs (4K MV ZNCC/3D-relief + rotateGlbY180 + Meshopt/WebP)
-RUN python -m pip install nodejs-wheel==22.20.0 \
+# Appended layers after cached base (comfy-kitchen FP8 + Node 22 GLB 4K postprocessor + Multi-View overlay)
+RUN python -m pip install --no-deps comfy-kitchen \
+    && python -m pip install nodejs-wheel==22.20.0 \
     && node -v && npm -v \
     && npm install --prefix /opt/glb-post --no-audit --no-fund \
         sharp@0.35.6 meshoptimizer@1.3.0 \
         @gltf-transform/core@4.5.1 @gltf-transform/extensions@4.5.1 @gltf-transform/functions@4.5.1 \
         adm-zip@0.5.18 \
     && NODE_PATH=/opt/glb-post/node_modules node -e "require('sharp'); require('meshoptimizer'); require('@gltf-transform/core'); require('@gltf-transform/extensions'); require('@gltf-transform/functions'); require('adm-zip'); console.log('Baked glb-post deps ok')"
+
+COPY pixal3d_mv_overlay/ /opt/sprint3d/third_party/Pixal3D/
 
 WORKDIR /app
 COPY cellocut_remesh.py flex_gemm_autotune.json glb_postprocess_cli.cjs handler.py /app/

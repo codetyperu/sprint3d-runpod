@@ -4856,6 +4856,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.isCompressedGlb = isCompressedGlb;
 exports.compressGlbBuffer = compressGlbBuffer;
+exports.stripTexturesFromGlbBuffer = stripTexturesFromGlbBuffer;
 exports.decodeGlbForMeshServer = decodeGlbForMeshServer;
 /**
  * GLB compression / decompression layer (Meshopt + WebP + Quantization).
@@ -4959,6 +4960,59 @@ async function compressGlbBuffer(rawGlb, opts) {
     catch (err) {
         console.warn('[glb-compress] compression failed, keeping original:', err);
         return rawGlb;
+    }
+}
+/**
+ * Strips all textures and UV maps from a GLB buffer, leaving clean matte-clay
+ * geometry (used when a legacy cloud fallback worker returns a textured GLB for
+ * an untextured `clay` / Без раскраски order).
+ */
+async function stripTexturesFromGlbBuffer(glbBuf) {
+    try {
+        await meshoptimizer_1.MeshoptEncoder.ready;
+        await meshoptimizer_1.MeshoptDecoder.ready;
+        const io = new core_1.NodeIO()
+            .registerExtensions(extensions_1.ALL_EXTENSIONS)
+            .registerDependencies({
+            'meshopt.decoder': meshoptimizer_1.MeshoptDecoder,
+            'meshopt.encoder': meshoptimizer_1.MeshoptEncoder,
+        });
+        const doc = await io.readBinary(new Uint8Array(glbBuf));
+        if (doc.getRoot().listTextures().length === 0) {
+            return glbBuf;
+        }
+        for (const mat of doc.getRoot().listMaterials()) {
+            mat
+                .setBaseColorTexture(null)
+                .setMetallicRoughnessTexture(null)
+                .setNormalTexture(null)
+                .setOcclusionTexture(null)
+                .setEmissiveTexture(null)
+                .setBaseColorFactor([0.82, 0.84, 0.86, 1])
+                .setMetallicFactor(0.05)
+                .setRoughnessFactor(0.55);
+        }
+        for (const mesh of doc.getRoot().listMeshes()) {
+            for (const prim of mesh.listPrimitives()) {
+                for (const sem of prim.listSemantics()) {
+                    if (sem.startsWith('TEXCOORD_') || sem.startsWith('COLOR_')) {
+                        prim.setAttribute(sem, null);
+                    }
+                }
+            }
+        }
+        await doc.transform((0, functions_1.dedup)(), (0, functions_1.prune)(), (0, functions_1.quantize)({
+            quantizePosition: 14,
+            quantizeNormal: 10,
+        }), (0, functions_1.meshopt)({
+            encoder: meshoptimizer_1.MeshoptEncoder,
+            level: 'medium',
+        }));
+        return Buffer.from(await io.writeBinary(doc));
+    }
+    catch (err) {
+        console.warn('[glb-compress] stripTexturesFromGlbBuffer failed, keeping original:', err);
+        return glbBuf;
     }
 }
 /**
