@@ -34,6 +34,7 @@ import os
 import random
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -101,10 +102,35 @@ if _IS_WSL2 and torch.cuda.is_available():
         print(f"[sprint3d] Notice: set_per_process_memory_fraction skipped: {_frac_err}", flush=True)
 
 _MODEL: Any = None
+_MV_PIPE: Any = None
+_SHARED_DINO_REF: Any = None
+_SHARED_NAF_REF: Any = None
+_SPARSE_FLOW_KV_SCOPE_FN: Any = None
+_WEIGHTS_PREPARED = False
 _BOOT_METRICS: Dict[str, Any] = {"autotune_seeded": _AUTOTUNE_SEEDED}
 _JOBS_SERVED = 0
 _PATCHES_INSTALLED = False
 _REQ_CTX = threading.local()
+
+CANONICAL_CAMERA_ANGLE_X = 0.3490658503988659
+CANONICAL_RADIUS = 3.1192049980163574
+CANONICAL_TRANSFORMS_4 = [
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, -CANONICAL_RADIUS], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    [[0.0, 0.0, 1.0, CANONICAL_RADIUS], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    [[-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, CANONICAL_RADIUS], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    [[0.0, 0.0, -1.0, -CANONICAL_RADIUS], [-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+]
+MV_REQUIRED_REL_FILES = (
+    "pipeline_mv.json",
+    "ckpts/ss_flow_img_dit_1_3B_64_bf16_mv.json",
+    "ckpts/ss_flow_img_dit_1_3B_64_bf16_mv.safetensors",
+    "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16_mv.json",
+    "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16_mv.safetensors",
+    "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16_mv.json",
+    "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16_mv.safetensors",
+    "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv.json",
+    "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv.safetensors",
+)
 
 
 def _get_req_opts() -> Dict[str, Any]:
@@ -252,7 +278,17 @@ def _warm_dirs_to_ram(dirs: List[str]) -> Dict[str, Any]:
     return {"files": len(files), "gb": gb, "sec": round(elapsed, 2), "mb_per_s": mb_s}
 
 
+def _host_ram_gb() -> float:
+    try:
+        return float((os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3))
+    except (AttributeError, ValueError, OSError):
+        return 64.0
+
+
 def prepare_weights() -> None:
+    global _WEIGHTS_PREPARED
+    if _WEIGHTS_PREPARED:
+        return
     t0 = time.time()
     resolved_dirs = []
     for name in ("pixal3d", "students"):
@@ -265,10 +301,7 @@ def prepare_weights() -> None:
             print(f"[sprint3d] WARNING: baked {name} missing or incomplete, falling back to hub at runtime", flush=True)
         else:
             resolved_dirs.append(d)
-    try:
-        sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
-    except (AttributeError, ValueError, OSError):
-        sys_ram_gb = 64.0
+    sys_ram_gb = _host_ram_gb()
     if sys_ram_gb >= 42.0:
         _BOOT_METRICS["warm_read"] = _warm_dirs_to_ram(resolved_dirs)
     else:
@@ -277,6 +310,7 @@ def prepare_weights() -> None:
     _BOOT_METRICS["weights_prepare_sec"] = round(time.time() - t0, 2)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    _WEIGHTS_PREPARED = True
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -864,9 +898,11 @@ def _enhance_front_texture_gpu_raw(
     faces = torch.from_numpy(np.ascontiguousarray(out_faces_np, dtype=np.int32)).cuda()
     uvs = torch.from_numpy(np.ascontiguousarray(out_uvs_flipped_np, dtype=np.float32)).cuda()
 
-    # Sprint3D bake.py transforms internal Z-up (x, y, z) -> GLB Y-up (x, z, -y), so front camera is +Z (+X right, +Y up):
-    mx, my, mz = verts[:, 0], verts[:, 1], verts[:, 2]
-    nx, ny, nz = nrms[:, 0], nrms[:, 1], nrms[:, 2]
+    # `bake_and_finalize` runs after `bake.py`'s `(x_vox, z_vox, -y_vox)` swap and BEFORE `export_glb`'s
+    # `PRODUCT_EXPORT_ROTATION = [[-1,0,0],[0,0,-1],[0,-1,0]]` + `rotateGlbY180`, so in `verts` (`vertices_np`):
+    # viewer_right (+x_vox) = +verts[:, 0], viewer_up (+y_vox) = -verts[:, 2], viewer_front (+z_vox) = +verts[:, 1]:
+    mx, my, mz = verts[:, 0], -verts[:, 2], verts[:, 1]
+    nx, ny, nz = nrms[:, 0], -nrms[:, 2], nrms[:, 1]
 
     cam_angle_x = float(camera_params["camera_angle_x"])
     cam_dist = float(camera_params["distance"])
@@ -1148,16 +1184,22 @@ def _install_hq_patches() -> None:
         _orig_dinov3_from_pretrained = _HF_DINOv3ViTModel.from_pretrained
 
         def _shared_dinov3_from_pretrained(pretrained_model_name_or_path, *d_args, **d_kwargs):
+            global _SHARED_DINO_REF
             key = str(pretrained_model_name_or_path)
             hit = _dinov3_cache.get(key)
             if hit is not None:
+                _SHARED_DINO_REF = hit
                 return hit
+            if _SHARED_DINO_REF is not None:
+                _dinov3_cache[key] = _SHARED_DINO_REF
+                return _SHARED_DINO_REF
             m = _orig_dinov3_from_pretrained(pretrained_model_name_or_path, *d_args, **d_kwargs)
             m.eval()
             m.requires_grad_(False)
             if torch.cuda.is_available():
                 m.to("cuda")
             _dinov3_cache[key] = m
+            _SHARED_DINO_REF = m
             return m
 
         _HF_DINOv3ViTModel.from_pretrained = _shared_dinov3_from_pretrained
@@ -1177,6 +1219,8 @@ def _install_hq_patches() -> None:
             loaded_models = {}
             init_cuda_set = set(_PERMANENT_CUDA_MODELS) | {"sparse_structure_flow_model"}
             for mk, mv in p_args["models"].items():
+                if mk == "tex_slat_flow_model_512":
+                    continue
                 if hasattr(cls, "model_names_to_load") and mk not in cls.model_names_to_load:
                     continue
                 try:
@@ -1192,13 +1236,14 @@ def _install_hq_patches() -> None:
             return inst
 
         def _streaming_init_pipeline(model_path=_pixal_inf.MODEL_PATH, device="cuda", low_vram=False):
+            global _SHARED_NAF_REF
             if low_vram or not _should_offload() or not str(device).startswith("cuda"):
                 return _orig_inf_init_pipeline(model_path=model_path, device=device, low_vram=low_vram)
             print(f"[Pipeline] Streaming 1-active-flow load from {model_path}...", flush=True)
             pipeline = _pixal_inf.Pixal3DImageTo3DPipeline.from_pretrained(model_path)
             pipeline.low_vram = False
             pipeline._device = torch.device("cuda")
-            shared_naf = None
+            shared_naf = _SHARED_NAF_REF
             for cond_key, attr_name in (
                 ("ss", "image_cond_model_ss"),
                 ("shape_512", "image_cond_model_shape_512"),
@@ -1211,6 +1256,7 @@ def _install_hq_patches() -> None:
                     if shared_naf is None:
                         cm._load_naf()
                         shared_naf = cm.naf_model
+                        _SHARED_NAF_REF = shared_naf
                     else:
                         cm.naf_model = shared_naf
                 setattr(pipeline, attr_name, cm)
@@ -1331,6 +1377,60 @@ def _install_hq_patches() -> None:
             }
 
         _PixalSinglePipe.get_proj_cond_shape = _fast_single_get_proj_cond_shape
+
+        try:
+            from pixal3d.pipelines.pixal3d_mv_image_to_3d import Pixal3DMVImageTo3DPipeline as _PixalMVPipe
+
+            @torch.no_grad()
+            def _fast_mv_get_proj_cond_shape(
+                self_pipe,
+                image_cond_model,
+                image_any,
+                coords: torch.Tensor,
+                camera_angle_x=None,
+                distance=None,
+                mesh_scale=1.0,
+                grid_resolution_override: Optional[int] = None,
+            ) -> dict:
+                views = self_pipe._views_of(image_any)
+                dev = self_pipe.device
+                grid_res = int(grid_resolution_override) if grid_resolution_override is not None else int(image_cond_model.grid_resolution)
+                denom = float(max(1, grid_res - 1))
+                fx = -1.0 + 2.0 * coords[:, 1].to(device=dev, dtype=torch.float32) / denom
+                fy = -1.0 + 2.0 * coords[:, 2].to(device=dev, dtype=torch.float32) / denom
+                fz = -1.0 + 2.0 * coords[:, 3].to(device=dev, dtype=torch.float32) / denom
+                sparse_pts = torch.stack((fx, -fz, fy), dim=-1)
+                orig_pts = image_cond_model.proj_grid._buffers["grid_points"]
+                image_cond_model.proj_grid._buffers["grid_points"] = sparse_pts
+                try:
+                    z_global, z_proj = self_pipe._run_extractor(
+                        image_cond_model, views, camera_angle_x, distance, mesh_scale
+                    )
+                finally:
+                    image_cond_model.proj_grid._buffers["grid_points"] = orig_pts
+                z_proj_sparse = z_proj.reshape(coords.shape[0], -1)
+                z_proj_st = _PixalSparseTensor(feats=z_proj_sparse, coords=coords)
+                return {
+                    "cond": {"global": z_global, "proj": z_proj_st},
+                    "neg_cond": {
+                        "global": torch.zeros_like(z_global),
+                        "proj": _PixalSparseTensor(feats=torch.zeros_like(z_proj_sparse), coords=coords),
+                    },
+                }
+
+            _orig_mv_image_for = _PixalMVPipe._image_for
+
+            def _geom_safe_mv_image_for(views: dict, image_cond_model: Any) -> torch.Tensor:
+                if not getattr(image_cond_model, "_is_tex_extractor", False) and "geom_images" in views:
+                    sz = image_cond_model.image_size
+                    if sz in views["geom_images"]:
+                        return views["geom_images"][sz]
+                return _orig_mv_image_for(views, image_cond_model)
+
+            _PixalMVPipe.get_proj_cond_shape = _fast_mv_get_proj_cond_shape
+            _PixalMVPipe._image_for = staticmethod(_geom_safe_mv_image_for)
+        except Exception as _mv_patch_exc:  # noqa: BLE001
+            print(f"[sprint3d] Notice: MV sparse proj patch skipped: {_mv_patch_exc}", flush=True)
     except Exception as _stream_exc:  # noqa: BLE001
         print(f"[sprint3d] Notice: streaming loader hook skipped: {_stream_exc}", flush=True)
 
@@ -1354,8 +1454,15 @@ def _install_hq_patches() -> None:
             delta_total = 0
             for b in range(arr.shape[0]):
                 cleaned_b, d_vox = _clean_occupancy_grid_3d(arr[b], max_hole_area=9, min_component_voxels=8)
+                sil_delta = 0
+                if b == 0 and opts.get("silhouette_rgba") is not None and opts.get("silhouette_camera_params") is not None:
+                    cleaned_b, sil_delta = _enforce_stage1_silhouette_solid(
+                        cleaned_b,
+                        np.array(opts["silhouette_rgba"])[:, :, 3],
+                        opts["silhouette_camera_params"],
+                    )
                 arr[b] = cleaned_b
-                delta_total += d_vox
+                delta_total += d_vox + sil_delta
             decoded = torch.from_numpy(arr[:, None]).to(device=decoded.device, dtype=torch.bool)
             opts.setdefault("hq_diagnostics", {})["stage1_voxel_delta"] = delta_total
         except Exception as exc:  # noqa: BLE001
@@ -1404,17 +1511,22 @@ def _install_hq_patches() -> None:
             except Exception:  # noqa: BLE001
                 pass
             try:
-                # 220 MB cap caches ALL 30 blocks' `to_kv(global)` (~180 MB) + `cond`/`neg_cond` bf16 cast memo,
-                # while avoiding multi-GB `proj_linear` caches so peak VRAM stays ~20.5 GiB across all token counts!
-                stack.enter_context(s3d_texture.texture_projection_reuse(flow_model, max_bytes=220 * 1024**2))
+                # 960 MB cap caches all 30 blocks' `to_kv(global)` + `cond`/`neg_cond` bf16 cast memo for 1-view and 4-view MV
+                # while avoiding multi-GB `proj_linear` caches so peak VRAM stays ~16 GiB across all 49k-57k token counts!
+                stack.enter_context(s3d_texture.texture_projection_reuse(flow_model, max_bytes=960 * 1024**2))
             except Exception:  # noqa: BLE001
                 pass
             yield
+
+    global _SPARSE_FLOW_KV_SCOPE_FN
+    _SPARSE_FLOW_KV_SCOPE_FN = _sparse_flow_kv_scope
 
     def _hq_prepare_image(self, image_path, object_id: str, work_dir, timer):
         tex_image, camera = _orig_prepare_image(self, image_path, object_id, work_dir, timer)
         opts = _get_req_opts()
         opts["camera_params"] = {k: float(v) for k, v in camera.items()}
+        if opts.get("silhouette_rgba") is not None and opts.get("silhouette_camera_params") is None:
+            opts["silhouette_camera_params"] = opts["camera_params"]
         if opts.get("geom_raw_rgba") is not None:
             opts["geom_prepared_image"] = self.pipe.preprocess_image(opts["geom_raw_rgba"])
         else:
@@ -1552,6 +1664,17 @@ def _install_hq_patches() -> None:
             orig_vertices, orig_faces = mesh.read()
             prep_timings["fill_holes_s"] = round(time.perf_counter() - started, 3)
 
+            remesh_vertices, remesh_faces = orig_vertices, orig_faces
+            if opts.get("silhouette_rgba") is not None and opts.get("silhouette_camera_params") is not None:
+                try:
+                    remesh_vertices, remesh_faces, sealed_px = _seal_residual_interior_backplate_gpu(
+                        orig_vertices, orig_faces, opts["silhouette_rgba"], opts["silhouette_camera_params"]
+                    )
+                    if sealed_px > 0:
+                        opts.setdefault("hq_diagnostics", {})["sealed_backplate_px"] = sealed_px
+                except Exception as weld_exc:  # noqa: BLE001
+                    print(f"[sprint3d] Notice: untextured backplate sealer skipped: {weld_exc}", flush=True)
+
             started = time.perf_counter()
             center = aabb.mean(dim=0)
             scale_extent = float((aabb[1] - aabb[0]).max().item())
@@ -1573,8 +1696,8 @@ def _install_hq_patches() -> None:
                     rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
                     try:
                         solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
-                            orig_vertices,
-                            orig_faces.long(),
+                            remesh_vertices,
+                            remesh_faces.long(),
                             resolution=dc_res,
                             band=dc_band,
                             project_back=eff_proj,
@@ -1596,8 +1719,8 @@ def _install_hq_patches() -> None:
                         dc_band = 1.0
                         rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
                         solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
-                            orig_vertices,
-                            orig_faces.long(),
+                            remesh_vertices,
+                            remesh_faces.long(),
                             resolution=dc_res,
                             band=dc_band,
                             project_back=eff_proj,
@@ -1842,6 +1965,17 @@ def _install_hq_patches() -> None:
             torch.cuda.synchronize()
             timings["bvh_build_s"] = round(time.perf_counter() - started, 3)
 
+            remesh_vertices, remesh_faces = orig_vertices, orig_faces
+            if opts.get("silhouette_rgba") is not None and opts.get("silhouette_camera_params") is not None:
+                try:
+                    remesh_vertices, remesh_faces, sealed_px = _seal_residual_interior_backplate_gpu(
+                        orig_vertices, orig_faces, opts["silhouette_rgba"], opts["silhouette_camera_params"]
+                    )
+                    if sealed_px > 0:
+                        opts.setdefault("hq_diagnostics", {})["sealed_backplate_px"] = sealed_px
+                except Exception as weld_exc:  # noqa: BLE001
+                    print(f"[sprint3d] Notice: Level-2 backplate sealer skipped: {weld_exc}", flush=True)
+
             started = time.perf_counter()
             center = aabb.mean(dim=0)
             scale_extent = float((aabb[1] - aabb[0]).max().item())
@@ -1862,8 +1996,8 @@ def _install_hq_patches() -> None:
                 rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
                 try:
                     solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
-                        orig_vertices,
-                        orig_faces.long(),
+                        remesh_vertices,
+                        remesh_faces.long(),
                         resolution=dc_res,
                         band=dc_band,
                         project_back=eff_proj,
@@ -1885,8 +2019,8 @@ def _install_hq_patches() -> None:
                     dc_band = 1.0
                     rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
                     solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
-                        orig_vertices,
-                        orig_faces.long(),
+                        remesh_vertices,
+                        remesh_faces.long(),
                         resolution=dc_res,
                         band=dc_band,
                         project_back=eff_proj,
@@ -2189,9 +2323,58 @@ def _make_synthetic_warmup_rgba(size: int = 512) -> Image.Image:
     return Image.fromarray(rgba, mode="RGBA")
 
 
+def _unload_mv_for_single() -> None:
+    global _MV_PIPE
+    if _MV_PIPE is None:
+        return
+    if _host_ram_gb() < 48.0:
+        print("[sprint3d] Low-RAM host (<48 GB): unloading MV pipeline before Single-View load", flush=True)
+        _MV_PIPE = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    else:
+        _move_modules(
+            _MV_PIPE,
+            _PERMANENT_CUDA_MODELS + ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024"),
+            _ALL_COND_ATTRS,
+            "cpu",
+        )
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _unload_single_for_mv() -> None:
+    global _MODEL
+    if _MODEL is None:
+        return
+    if _host_ram_gb() < 48.0:
+        print("[sprint3d] Low-RAM host (<48 GB): unloading Single-View pipeline before MV load", flush=True)
+        _MODEL = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    else:
+        _move_modules(
+            _MODEL.pipe,
+            _PERMANENT_CUDA_MODELS + ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024"),
+            _ALL_COND_ATTRS,
+            "cpu",
+        )
+        if getattr(_MODEL, "moge", None) is not None:
+            _MODEL.moge.to("cpu")
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def load_model() -> Any:
     global _MODEL
+    if _MV_PIPE is not None:
+        _unload_mv_for_single()
     if _MODEL is not None:
+        _restore_for_shape_stage(_MODEL)
         return _MODEL
     t0 = time.time()
     prepare_weights()
@@ -2229,6 +2412,1184 @@ def load_model() -> Any:
     if torch.cuda.is_available():
         _BOOT_METRICS["device_name"] = torch.cuda.get_device_name()
     return _MODEL
+
+
+def _dir_has_mv_files(base_dir: str) -> bool:
+    if not base_dir or not os.path.isdir(base_dir):
+        return False
+    return all(
+        os.path.isfile(os.path.join(base_dir, rel)) and os.path.getsize(os.path.join(base_dir, rel)) > 100
+        for rel in MV_REQUIRED_REL_FILES
+    )
+
+
+def _has_mv_weights() -> bool:
+    for ext_root in (os.environ.get("SPRINT3D_EXTERNAL_WEIGHTS", ""), WEIGHTS_ROOT):
+        if ext_root and _dir_has_mv_files(os.path.join(ext_root, "pixal3d")):
+            return True
+    for snap in _cached_snapshot_candidates("TencentARC/Pixal3D", "b0cb2e1b794cab9aa0ac38a95d794a4d9337437f"):
+        if _dir_has_mv_files(snap):
+            return True
+    return False
+
+
+def _resolve_mv_weights_dir() -> str:
+    prepare_weights()
+    for ext_root in (os.environ.get("SPRINT3D_EXTERNAL_WEIGHTS", ""), WEIGHTS_ROOT):
+        if ext_root:
+            cand = os.path.join(ext_root, "pixal3d")
+            if _dir_has_mv_files(cand):
+                return cand
+    for snap in _cached_snapshot_candidates("TencentARC/Pixal3D", "b0cb2e1b794cab9aa0ac38a95d794a4d9337437f"):
+        if _dir_has_mv_files(snap):
+            return snap
+
+    # Fallback: download missing MV checkpoints into writable dir and symlink shared decoders from single-view pixal3d
+    target = os.path.join(_writable_download_root(), "pixal3d_mv")
+    os.makedirs(os.path.join(target, "ckpts"), exist_ok=True)
+    base_p3d = os.path.join(WEIGHTS_ROOT, "pixal3d")
+    for dec_rel in (
+        "ckpts/ss_dec_conv3d_16l8_fp16.json",
+        "ckpts/ss_dec_conv3d_16l8_fp16.safetensors",
+        "ckpts/shape_dec_next_dc_f16c32_fp16.json",
+        "ckpts/shape_dec_next_dc_f16c32_fp16.safetensors",
+        "ckpts/tex_dec_next_dc_f16c32_fp16.json",
+        "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors",
+    ):
+        src_p = os.path.join(base_p3d, dec_rel)
+        dst_p = os.path.join(target, dec_rel)
+        if os.path.isfile(src_p) and not os.path.exists(dst_p):
+            os.symlink(os.path.realpath(src_p), dst_p)
+    if not _dir_has_mv_files(target):
+        from huggingface_hub import snapshot_download
+
+        prev_off = os.environ.pop("HF_HUB_OFFLINE", None)
+        try:
+            print(f"[sprint3d] Downloading TencentARC/Pixal3D MV checkpoints to {target}...", flush=True)
+            snapshot_download(
+                "TencentARC/Pixal3D",
+                local_dir=target,
+                allow_patterns=["pipeline_mv.json", "ckpts/*_mv.json", "ckpts/*_mv.safetensors"],
+            )
+        finally:
+            if prev_off is not None:
+                os.environ["HF_HUB_OFFLINE"] = prev_off
+    return target
+
+
+def _restore_mv_for_shape_stage(mv_pipe: Any) -> None:
+    if mv_pipe is None or not torch.cuda.is_available():
+        return
+    if not _should_offload():
+        _move_modules(
+            mv_pipe,
+            _PERMANENT_CUDA_MODELS + ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024"),
+            _ALL_COND_ATTRS,
+            "cuda",
+        )
+    else:
+        _move_modules(mv_pipe, _PERMANENT_CUDA_MODELS + ("sparse_structure_flow_model",), _ALL_COND_ATTRS, "cuda")
+        _move_modules(mv_pipe, ("shape_slat_flow_model_512", "shape_slat_flow_model_1024"), (), "cpu")
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+
+
+def load_mv_pipeline() -> Any:
+    global _MV_PIPE, _SHARED_NAF_REF
+    if _MODEL is not None:
+        _unload_single_for_mv()
+    if _MV_PIPE is not None:
+        _restore_mv_for_shape_stage(_MV_PIPE)
+        return _MV_PIPE
+
+    t0 = time.time()
+    prepare_weights()
+    _install_hq_patches()
+
+    try:
+        import flex_gemm.utils as _fg_utils
+
+        if os.path.isfile(RUNTIME_AUTOTUNE_CACHE) and hasattr(_fg_utils, "load_autotune_cache"):
+            _fg_utils.load_autotune_cache(RUNTIME_AUTOTUNE_CACHE)
+    except Exception:  # noqa: BLE001
+        pass
+
+    from sprint3d.auxiliary import use_pinned_auxiliary_models
+    import inference as _pixal_inf
+    from pixal3d.pipelines.pixal3d_mv_image_to_3d import Pixal3DMVImageTo3DPipeline
+    from pixal3d.trainers.flow_matching.mixins.image_conditioned_proj import DinoV3ProjMultiViewFeatureExtractor
+
+    for key in [k for k in list(sys.modules) if k == "src" or k.startswith("src.")]:
+        del sys.modules[key]
+    aux = use_pinned_auxiliary_models(_pixal_inf, WEIGHTS_ROOT)
+    dino_dir = os.path.join(WEIGHTS_ROOT, "dinov3")
+    dino_src = dino_dir if os.path.isfile(os.path.join(dino_dir, "config.json")) else aux.get("dinov3_model", "camenduru/dinov3-vitl16-pretrain-lvd1689m")
+
+    mv_dir = _resolve_mv_weights_dir()
+    print(f"[sprint3d-mv] Streaming 1-active-flow MV load from {mv_dir}...", flush=True)
+    pipe = Pixal3DMVImageTo3DPipeline.from_pretrained(mv_dir, "pipeline_mv.json")
+    pipe.low_vram = False
+    pipe._device = torch.device("cuda")
+
+    shared_naf = _SHARED_NAF_REF
+    mv_cfgs = (
+        ("ss", "image_cond_model_ss", {"model_name": dino_src, "image_size": 512, "grid_resolution": 16, "multiview_fusion": "average"}),
+        ("shape_512", "image_cond_model_shape_512", {"model_name": dino_src, "image_size": 512, "grid_resolution": 32, "use_naf_upsample": True, "naf_target_size": 512, "multiview_fusion": "average"}),
+        ("shape_1024", "image_cond_model_shape_1024", {"model_name": dino_src, "image_size": 1024, "grid_resolution": 64, "use_naf_upsample": True, "naf_target_size": 512, "multiview_fusion": "average"}),
+        ("tex_1024", "image_cond_model_tex_1024", {"model_name": dino_src, "image_size": 1024, "grid_resolution": 64, "use_naf_upsample": True, "naf_target_size": 1024, "multiview_fusion": "average"}),
+    )
+    for cond_key, attr_name, cfg in mv_cfgs:
+        ext = DinoV3ProjMultiViewFeatureExtractor(**cfg)
+        ext._is_tex_extractor = cond_key == "tex_1024"
+        ext.eval()
+        ext.to("cuda")
+        if cfg.get("use_naf_upsample"):
+            if shared_naf is None:
+                ext._load_naf()
+                shared_naf = ext.naf_model
+                _SHARED_NAF_REF = shared_naf
+            else:
+                ext.naf_model = shared_naf
+        setattr(pipe, attr_name, ext)
+        gc.collect()
+
+    _restore_mv_for_shape_stage(pipe)
+    _MV_PIPE = pipe
+    _BOOT_METRICS["mv_load_sec"] = round(time.time() - t0, 2)
+    if torch.cuda.is_available():
+        _BOOT_METRICS["device_name"] = torch.cuda.get_device_name()
+    print(f"[sprint3d-mv] Multi-View 1-active-flow pipeline ready in {_BOOT_METRICS['mv_load_sec']}s", flush=True)
+    return _MV_PIPE
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Canonical 4-View Conditioning, Stage-1/Stage-2 Silhouette Guards, and Native MV -> TURBO HQ v8 CelloCut 1024 Runner
+# --------------------------------------------------------------------------------------------------------------------
+def _to_cond_tensor(image: Image.Image, image_size: int, lift_black_floor: bool = False) -> torch.Tensor:
+    im = image.convert("RGBA").resize((image_size, image_size), Image.Resampling.LANCZOS)
+    alpha = torch.tensor(np.array(im.getchannel(3)), dtype=torch.float32) / 255.0
+    rgb = torch.tensor(np.array(im.convert("RGB")), dtype=torch.float32).permute(2, 0, 1) / 255.0
+    if lift_black_floor:
+        rgb = 0.16 + 0.84 * rgb
+    return rgb * alpha.unsqueeze(0)
+
+
+def _build_strict_interior_silhouette_mask(alpha_u8: np.ndarray, alpha_thresh: int = 210) -> Tuple[np.ndarray, np.ndarray]:
+    from scipy import ndimage
+
+    fg = alpha_u8 >= int(alpha_thresh)
+    if not fg.any():
+        return fg, np.zeros(alpha_u8.shape, dtype=np.float32)
+    lbl, n_cc = ndimage.label(fg, structure=np.ones((3, 3), dtype=bool))
+    if n_cc > 1:
+        cnts = np.bincount(lbl.ravel())
+        cnts[0] = 0
+        min_area = max(1, int(round(0.01 * float(fg.sum()))))
+        keep = cnts >= min_area
+        keep[0] = False
+        if not keep.any():
+            keep[int(cnts.argmax())] = True
+        fg = keep[lbl]
+    edt = ndimage.distance_transform_edt(fg).astype(np.float32)
+    return fg, edt
+
+
+def _enforce_stage1_silhouette_solid(
+    grid64: np.ndarray,
+    alpha_512: np.ndarray,
+    camera_params: Dict[str, float],
+) -> Tuple[np.ndarray, int]:
+    from scipy import ndimage, spatial
+
+    out = grid64.astype(bool, copy=True)
+    if out.shape != (64, 64, 64) or alpha_512 is None or alpha_512.shape != (512, 512):
+        return out, 0
+    fg_512, edt_512 = _build_strict_interior_silhouette_mask(alpha_512, alpha_thresh=210)
+    interior_512 = edt_512 >= 6.0
+    interior_256 = interior_512.reshape(256, 2, 256, 2).all(axis=(1, 3))
+    if not interior_256.any():
+        return out, 0
+
+    cam_angle_x = float(camera_params["camera_angle_x"])
+    cam_dist = float(camera_params["distance"])
+    mesh_scale = max(1e-4, float(camera_params.get("mesh_scale", 1.0)))
+    tan_half = math.tan(cam_angle_x / 2.0)
+
+    ys, xs = np.nonzero(interior_256)
+    u = (xs.astype(np.float32) + 0.5) / 256.0
+    v = (ys.astype(np.float32) + 0.5) / 256.0
+    iz_vals = np.arange(64, dtype=np.float32)
+    mz_vals = (0.5 * (-1.0 + 2.0 * iz_vals / 63.0)) / mesh_scale
+    depths = np.maximum(0.05, cam_dist - mz_vals)
+    mx = (u[:, None] - 0.5) * 2.0 * depths[None, :] * tan_half * mesh_scale
+    my = (0.5 - v[:, None]) * 2.0 * depths[None, :] * tan_half * mesh_scale
+    ix = np.clip(np.rint(((2.0 * mx) + 1.0) * 0.5 * 63.0).astype(np.int32), 0, 63)
+    iy = np.clip(np.rint(((2.0 * my) + 1.0) * 0.5 * 63.0).astype(np.int32), 0, 63)
+    iz_grid = np.broadcast_to(np.arange(64, dtype=np.int32)[None, :], ix.shape)
+
+    occ = out[ix, iy, iz_grid]
+    hit_count = occ.sum(axis=1)
+    uncov_ray = hit_count == 0
+    if not uncov_ray.any():
+        return out, 0
+
+    uncov_256 = np.zeros((256, 256), dtype=bool)
+    uncov_256[ys[uncov_ray], xs[uncov_ray]] = True
+    lbl_u, n_u = ndimage.label(uncov_256, structure=np.ones((3, 3), dtype=bool))
+    if n_u == 0:
+        return out, 0
+    cnt_u = np.bincount(lbl_u.ravel())
+    cnt_u[0] = 0
+    keep_u = cnt_u >= 16
+    keep_u[0] = False
+    if not keep_u.any():
+        return out, 0
+    for cid in range(1, n_u + 1):
+        if not keep_u[cid]:
+            continue
+        comp_c = lbl_u == cid
+        ring_c = ndimage.binary_dilation(comp_c, structure=np.ones((3, 3), dtype=bool)) & (~comp_c)
+        outer_touch = int((ring_c & (~interior_256)).sum()) / max(1, int(ring_c.sum()))
+        if outer_touch > 0.22:
+            keep_u[cid] = False
+    if not keep_u.any():
+        return out, 0
+
+    big_uncov_256 = keep_u[lbl_u]
+    fill_sel = big_uncov_256[ys, xs] & uncov_ray
+    if not fill_sel.any():
+        return out, 0
+
+    before_sum = int(out.sum())
+    cov_pts_list: List[np.ndarray] = []
+    cov_z_list: List[np.ndarray] = []
+    cov_mask = hit_count > 0
+    if cov_mask.any():
+        occ_cov = occ[cov_mask]
+        iz_front = 63 - np.argmax(occ_cov[:, ::-1], axis=1)
+        iz_back = np.argmax(occ_cov, axis=1)
+        cov_pts_list.append(np.stack([xs[cov_mask], ys[cov_mask]], axis=-1).astype(np.float32))
+        cov_z_list.append((0.50 * iz_back + 0.50 * iz_front).astype(np.float32))
+
+    if cov_pts_list:
+        pts_cov = np.concatenate(cov_pts_list, axis=0)
+        iz_anchor = np.concatenate(cov_z_list, axis=0)
+        pts_uncov = np.stack([xs[fill_sel], ys[fill_sel]], axis=-1).astype(np.float32)
+        tree = spatial.cKDTree(pts_cov)
+        k_nn = min(24, pts_cov.shape[0])
+        dists, idxs = tree.query(pts_uncov, k=k_nn)
+        if k_nn == 1:
+            iz_fill = iz_anchor[idxs]
+            chasm_ray = np.zeros(pts_uncov.shape[0], dtype=bool)
+        else:
+            nb_iz = iz_anchor[idxs]
+            iz_span = np.percentile(nb_iz, 85, axis=1) - np.percentile(nb_iz, 15, axis=1)
+            chasm_ray = iz_span > 9.0
+            w = 1.0 / np.maximum(dists.astype(np.float32), 1.0)
+            w /= w.sum(axis=1, keepdims=True)
+            iz_fill = (nb_iz * w).sum(axis=1)
+    else:
+        iz_fill = np.full(int(fill_sel.sum()), 31.5, dtype=np.float32)
+        chasm_ray = np.zeros(int(fill_sel.sum()), dtype=bool)
+
+    keep_non_chasm = ~chasm_ray
+    if not keep_non_chasm.any():
+        return out, 0
+    iz_c = np.clip(np.rint(iz_fill[keep_non_chasm]).astype(np.int32), 1, 62)
+    fill_idx = np.flatnonzero(fill_sel)[keep_non_chasm]
+    for d_off in (-1, 0, 1):
+        zz = np.clip(iz_c + d_off, 0, 63)
+        out[ix[fill_idx, zz], iy[fill_idx, zz], zz] = True
+    return out, int(out.sum()) - before_sum
+
+
+@torch.no_grad()
+def _seal_residual_interior_backplate_gpu(
+    vertices: torch.Tensor,
+    faces: torch.Tensor,
+    silhouette_rgba: Image.Image,
+    camera_params: Dict[str, float],
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    import nvdiffrast.torch as dr
+    from scipy import ndimage, spatial
+    from sprint3d.mesh.bake import raster_context
+
+    R = 512
+    im = silhouette_rgba.convert("RGBA").resize((R, R), Image.Resampling.BILINEAR)
+    alpha_512 = np.array(im, dtype=np.uint8)[:, :, 3]
+    fg_512, edt_512 = _build_strict_interior_silhouette_mask(alpha_512, alpha_thresh=210)
+    interior_512 = edt_512 >= 6.0
+    if not interior_512.any() or vertices.shape[0] == 0 or faces.shape[0] == 0:
+        return vertices, faces, 0
+
+    cam_angle_x = float(camera_params["camera_angle_x"])
+    cam_dist = float(camera_params["distance"])
+    tan_half = math.tan(cam_angle_x / 2.0)
+
+    mx, my, mz = vertices[:, 0], vertices[:, 1], vertices[:, 2]
+    depth = (cam_dist - mz).clamp(min=0.05)
+    u_cam = 0.5 + mx / (2.0 * depth * tan_half)
+    v_cam = 0.5 - my / (2.0 * depth * tan_half)
+    near, far = max(0.05, cam_dist - 0.85), cam_dist + 0.85
+    z_ndc = 2.0 * (depth - near) / (far - near) - 1.0
+    x_clip, y_clip = (u_cam * 2.0 - 1.0) * depth, (v_cam * 2.0 - 1.0) * depth
+    if not bool(torch.isfinite(vertices).all().item()):
+        return vertices, faces, 0
+
+    cam_clip_front = torch.stack([x_clip, y_clip, z_ndc * depth, depth], dim=-1).unsqueeze(0).contiguous()
+    cam_clip_back = torch.stack([x_clip, y_clip, -z_ndc * depth, depth], dim=-1).unsqueeze(0).contiguous()
+    faces_i32 = faces.int().contiguous()
+    n_verts, n_faces = int(vertices.shape[0]), int(faces_i32.shape[0])
+    if n_faces == 0 or int(faces_i32.min().item()) < 0 or int(faces_i32.max().item()) >= n_verts:
+        return vertices, faces, 0
+    mz_attr = mz.unsqueeze(0).unsqueeze(-1).contiguous()
+
+    cam_hit_t = torch.zeros((R, R), device=vertices.device, dtype=torch.bool)
+    mz_front_t = torch.full((R, R), -1e9, device=vertices.device, dtype=torch.float32)
+    mz_back_t = torch.full((R, R), 1e9, device=vertices.device, dtype=torch.float32)
+    ctx = raster_context()
+    for i in range(0, n_faces, 100_000):
+        f_chunk = faces_i32[i : i + 100_000].contiguous()
+        rf, _ = dr.rasterize(ctx, cam_clip_front, f_chunk, [R, R])
+        hf = rf[0, ..., 3] > 0
+        mf = dr.interpolate(mz_attr, rf, f_chunk)[0][0, ..., 0]
+        mz_front_t = torch.where(hf & (mf > mz_front_t), mf, mz_front_t)
+        cam_hit_t |= hf
+        rb, _ = dr.rasterize(ctx, cam_clip_back, f_chunk, [R, R])
+        hb = rb[0, ..., 3] > 0
+        mb = dr.interpolate(mz_attr, rb, f_chunk)[0][0, ..., 0]
+        mz_back_t = torch.where(hb & (mb < mz_back_t), mb, mz_back_t)
+
+    cam_hit = cam_hit_t.detach().cpu().numpy()
+    raw_holes = interior_512 & (~cam_hit)
+    if not raw_holes.any():
+        return vertices, faces, 0
+
+    lbl_h, num_h = ndimage.label(raw_holes, structure=np.ones((3, 3), dtype=bool))
+    if num_h == 0:
+        return vertices, faces, 0
+    cnt_h = np.bincount(lbl_h.ravel())
+    cnt_h[0] = 0
+    keep_h = cnt_h >= 2
+    keep_h[0] = False
+    if not keep_h.any():
+        return vertices, faces, 0
+
+    hole_mask = keep_h[lbl_h]
+    n_hole_px = int(hole_mask.sum())
+    patch_mask = ndimage.binary_dilation(hole_mask, structure=np.ones((5, 5), dtype=bool)) & (edt_512 >= 4.0)
+    if not patch_mask.any():
+        return vertices, faces, 0
+
+    hit_ys, hit_xs = np.nonzero(cam_hit)
+    if hit_xs.size == 0:
+        return vertices, faces, 0
+    mz_front_buf = torch.where(cam_hit_t, mz_front_t, torch.zeros_like(mz_front_t)).detach().cpu().numpy()
+    mz_back_buf = torch.where(cam_hit_t, mz_back_t, torch.zeros_like(mz_back_t)).detach().cpu().numpy()
+
+    corners = np.zeros((R + 1, R + 1), dtype=bool)
+    corners[:-1, :-1] |= patch_mask
+    corners[:-1, 1:] |= patch_mask
+    corners[1:, :-1] |= patch_mask
+    corners[1:, 1:] |= patch_mask
+    cy, cx = np.nonzero(corners)
+    n_c = cx.size
+    if n_c == 0:
+        return vertices, faces, 0
+
+    hit_pts = np.stack([hit_xs.astype(np.float32) + 0.5, hit_ys.astype(np.float32) + 0.5], axis=-1)
+    hit_mz_back = mz_back_buf[hit_ys, hit_xs].astype(np.float32)
+    corner_pts = np.stack([cx.astype(np.float32), cy.astype(np.float32)], axis=-1)
+    tree = spatial.cKDTree(hit_pts)
+    k_nn = min(32, hit_pts.shape[0])
+    dists, idxs = tree.query(corner_pts, k=k_nn)
+    if k_nn == 1:
+        mz_back_c = hit_mz_back[idxs]
+    else:
+        nb_mz = hit_mz_back[idxs]
+        nb_w = 1.0 / np.maximum(dists.astype(np.float32), 1.0)
+        k_back = max(1, k_nn // 2)
+        order_k = np.argpartition(nb_mz, kth=k_back - 1, axis=1)[:, :k_back]
+        rows_idx = np.arange(n_c, dtype=np.int64)[:, None]
+        sel_w = nb_w[rows_idx, order_k]
+        sel_w /= np.maximum(sel_w.sum(axis=1, keepdims=True), 1e-8)
+        mz_back_c = (nb_mz[rows_idx, order_k] * sel_w).sum(axis=1)
+
+    cam_hit_clean = ndimage.binary_erosion(cam_hit, structure=np.ones((3, 3), dtype=bool))
+    if int(cam_hit_clean.sum()) < 64:
+        cam_hit_clean = cam_hit
+    clean_ys, clean_xs = np.nonzero(cam_hit_clean)
+    clean_pts = np.stack([clean_xs.astype(np.float32) + 0.5, clean_ys.astype(np.float32) + 0.5], axis=-1)
+    clean_mz_front = mz_front_buf[clean_ys, clean_xs].astype(np.float32)
+    tree_f = spatial.cKDTree(clean_pts)
+    k_f = min(32, clean_pts.shape[0])
+    dists_f, idxs_f = tree_f.query(corner_pts, k=k_f)
+    if k_f == 1:
+        mz_f_est = clean_mz_front[idxs_f]
+        corner_chasm = np.zeros(n_c, dtype=bool)
+    else:
+        nb_mz_f = clean_mz_front[idxs_f]
+        nb_wf = 1.0 / np.maximum(dists_f.astype(np.float32), 1.0)
+        ord_f = np.argsort(nb_mz_f, axis=1)
+        rows_f = np.arange(n_c, dtype=np.int64)[:, None]
+        sorted_mzf = nb_mz_f[rows_f, ord_f]
+        z_p85 = sorted_mzf[:, min(k_f - 1, int(round(0.85 * (k_f - 1))))]
+        z_p15 = sorted_mzf[:, max(0, int(round(0.15 * (k_f - 1))))]
+        corner_chasm = (z_p85 - z_p15) > 0.10
+        s_n0, s_n1 = min(k_f - 1, int(0.15 * k_f)), max(min(k_f - 1, int(0.15 * k_f)) + 1, int(0.50 * k_f))
+        w_n = nb_wf[rows_f, ord_f][:, s_n0:s_n1]
+        mz_f_est = (sorted_mzf[:, s_n0:s_n1] * w_n).sum(axis=1) / np.maximum(w_n.sum(axis=1), 1e-8)
+
+    z_front_target = mz_f_est - 0.0010
+    z_back = np.maximum(np.clip(np.minimum(mz_back_c, z_front_target - 0.0040), -0.47, 0.45), z_front_target - 0.020)
+    z_front = np.clip(z_front_target, z_back + 0.0025, 0.46)
+    u_c, v_c = cx.astype(np.float32) / float(R), cy.astype(np.float32) / float(R)
+
+    def _pts_at_mz(mz_arr: np.ndarray) -> np.ndarray:
+        d_arr = np.maximum(0.05, cam_dist - mz_arr)
+        return np.stack([(u_c - 0.5) * 2.0 * d_arr * tan_half, (0.5 - v_c) * 2.0 * d_arr * tan_half, mz_arr], axis=-1).astype(np.float32)
+
+    patch_v_np = np.concatenate([_pts_at_mz(z_front), _pts_at_mz(z_back)], axis=0)
+    corner_id = np.full((R + 1, R + 1), -1, dtype=np.int32)
+    corner_id[cy, cx] = np.arange(n_c, dtype=np.int32)
+    py_raw, px_raw = np.nonzero(patch_mask)
+    tl_r, tr_r = corner_id[py_raw, px_raw], corner_id[py_raw, px_raw + 1]
+    bl_r, br_r = corner_id[py_raw + 1, px_raw], corner_id[py_raw + 1, px_raw + 1]
+    quad_zf = np.stack([z_front[tl_r], z_front[tr_r], z_front[bl_r], z_front[br_r]], axis=-1)
+    valid_q = (
+        (~(corner_chasm[tl_r] | corner_chasm[tr_r] | corner_chasm[bl_r] | corner_chasm[br_r]))
+        & ((quad_zf.max(axis=1) - quad_zf.min(axis=1)) <= 0.045)
+    )
+    if not valid_q.any():
+        return vertices, faces, 0
+    patch_mask_clean = np.zeros_like(patch_mask)
+    patch_mask_clean[py_raw[valid_q], px_raw[valid_q]] = True
+    patch_mask = patch_mask_clean
+    n_hole_px = int((hole_mask & patch_mask).sum())
+    if n_hole_px == 0:
+        return vertices, faces, 0
+    py, px = np.nonzero(patch_mask)
+    tl, tr, bl, br = corner_id[py, px], corner_id[py, px + 1], corner_id[py + 1, px], corner_id[py + 1, px + 1]
+    tri_groups = [
+        np.stack([tl, bl, br], axis=-1),
+        np.stack([tl, br, tr], axis=-1),
+        np.stack([tl + n_c, br + n_c, bl + n_c], axis=-1),
+        np.stack([tl + n_c, tr + n_c, br + n_c], axis=-1),
+    ]
+    for mask_e, a_e, b_e in (
+        ((py == 0) | (~patch_mask[np.maximum(0, py - 1), px]), tl, tr),
+        ((py == R - 1) | (~patch_mask[np.minimum(R - 1, py + 1), px]), br, bl),
+        ((px == R - 1) | (~patch_mask[py, np.minimum(R - 1, px + 1)]), tr, br),
+        ((px == 0) | (~patch_mask[py, np.maximum(0, px - 1)]), bl, tl),
+    ):
+        if mask_e.any():
+            ae, be = a_e[mask_e], b_e[mask_e]
+            tri_groups.append(np.stack([ae, be, be + n_c], axis=-1))
+            tri_groups.append(np.stack([ae, be + n_c, ae + n_c], axis=-1))
+
+    patch_f_np = np.concatenate(tri_groups, axis=0).astype(np.int32)
+    base_v = int(vertices.shape[0])
+    patch_v_t = torch.from_numpy(patch_v_np).to(device=vertices.device, dtype=vertices.dtype)
+    patch_f_t = torch.from_numpy(patch_f_np + base_v).to(device=faces.device, dtype=faces.dtype)
+    return torch.cat([vertices, patch_v_t], dim=0), torch.cat([faces, patch_f_t], dim=0), n_hole_px
+
+
+def _clip_rear_view_phantom_overhang(views: List[Image.Image]) -> List[Image.Image]:
+    try:
+        if len(views) >= 3:
+            from scipy import ndimage
+
+            v0 = views[0].convert("RGBA")
+            v2 = views[2].convert("RGBA")
+            W2, H2 = v2.size
+            v0_match = v0.resize((W2, H2), Image.Resampling.BILINEAR) if v0.size != (W2, H2) else v0
+            a0 = np.array(v0_match)[..., 3] > 24
+            arr2 = np.array(v2, dtype=np.uint8)
+            a2 = arr2[..., 3] > 24
+            rad = max(8, int(round(0.014 * W2)))
+            front_mirror = np.fliplr(a0)
+            if bool(front_mirror.any()):
+                dil_front_mirror = ndimage.distance_transform_edt(~front_mirror) <= float(rad)
+                overhang = a2 & (~dil_front_mirror)
+                fg2 = int(a2.sum())
+                ov_px = int(overhang.sum())
+                if fg2 > 0 and 0 < ov_px < int(0.12 * fg2):
+                    arr2[overhang] = 0
+                    views = list(views)
+                    views[2] = Image.fromarray(arr2)
+    except Exception:  # noqa: BLE001
+        pass
+    return views
+
+
+def _align_side_profiles_projective_consistency(views: List[Image.Image]) -> List[Image.Image]:
+    if len(views) != 4 or views[1].size != views[3].size:
+        return views
+    W, H = views[1].size
+    if W != H or W < 256:
+        return views
+    try:
+        from scipy import ndimage
+
+        def _fg_mask(im: Image.Image) -> np.ndarray:
+            arr = np.array(im.convert("RGBA"), dtype=np.uint8)
+            return (arr[..., 3] >= 128) if int((arr[..., 3] < 240).sum()) > 1000 else (arr[..., :3].min(axis=2) < 244)
+
+        a1, a3 = _fg_mask(views[1]), _fg_mask(views[3])
+        ys1, xs1 = np.nonzero(a1)
+        ys3, xs3 = np.nonzero(a3)
+        if ys1.size == 0 or ys3.size == 0:
+            return views
+        w_full1, h_full1 = int(xs1.max() - xs1.min() + 1), int(ys1.max() - ys1.min() + 1)
+        w_full3, h_full3 = int(xs3.max() - xs3.min() + 1), int(ys3.max() - ys3.min() + 1)
+        if h_full1 < int(0.15 * H) or h_full3 < int(0.15 * H) or (w_full1 / max(1, h_full1)) > 0.65 or (w_full3 / max(1, h_full3)) > 0.65:
+            return views
+
+        s_close = np.ones((1, max(3, int(round(0.003 * W)))), dtype=bool)
+        a1_c, a3_c = ndimage.binary_closing(a1, structure=s_close), ndimage.binary_closing(a3, structure=s_close)
+        raw_delta = np.full(H, np.nan, dtype=np.float32)
+        min_w = max(16.0, 0.03 * float(W))
+        for y in range(H):
+            x1, x3 = np.flatnonzero(a1_c[y]), np.flatnonzero(a3_c[y])
+            if float(x1.size) < min_w or float(x3.size) < min_w:
+                continue
+            span1, span3 = float(x1[-1] - x1[0] + 1), float(x3[-1] - x3[0] + 1)
+            if (float(x1.size) / span1) < 0.84 or (float(x3.size) / span3) < 0.84:
+                continue
+            ratio = span1 / span3
+            if 0.78 <= ratio <= 1.28:
+                raw_delta[y] = 0.5 * float(x1[0] + x1[-1]) + 0.5 * float(x3[0] + x3[-1]) - float(W - 1)
+
+        valid_y = np.flatnonzero(~np.isnan(raw_delta))
+        if valid_y.size < max(16, int(0.60 * min(h_full1, h_full3))):
+            return views
+        ys = np.arange(H, dtype=np.float32)
+        interp_delta = np.interp(ys, valid_y.astype(np.float32), raw_delta[valid_y])
+        dist_out = np.maximum(0.0, np.maximum(float(valid_y[0]) - ys, ys - float(valid_y[-1])))
+        med = float(np.median(raw_delta[valid_y]))
+        interp_delta = med + (interp_delta - med) * np.exp(-0.5 * ((dist_out / (0.04 * float(H))) ** 2))
+        smooth_delta = ndimage.gaussian_filter1d(interp_delta, sigma=0.045 * float(H), mode="nearest")
+        eff = np.sign(smooth_delta) * np.maximum(0.0, np.abs(smooth_delta) - 0.005 * float(W))
+        max_neg = min(0.035 * float(W), max(0.0, min(float(xs1.min()), float(xs3.min())) - 12.0))
+        max_pos = min(0.035 * float(W), max(0.0, float(W - 13) - max(float(xs1.max()), float(xs3.max()))))
+        dx = np.clip(-0.5 * eff, -max_neg, max_pos).astype(np.float32)
+        for y in range(1, H):
+            dx[y] = min(float(dx[y - 1]) + 0.075, max(float(dx[y - 1]) - 0.075, float(dx[y])))
+        for y in range(H - 2, -1, -1):
+            dx[y] = min(float(dx[y + 1]) + 0.075, max(float(dx[y + 1]) - 0.075, float(dx[y])))
+        if float(np.max(np.abs(dx))) < 1.5:
+            return views
+
+        def _shift_rows_premult(im: Image.Image, dx_arr: np.ndarray) -> Image.Image:
+            arr = np.array(im.convert("RGBA"), dtype=np.float32)
+            a = arr[..., 3:4] / 255.0
+            premult = np.concatenate([arr[..., :3] * a, arr[..., 3:4]], axis=-1)
+            src_x = np.arange(W, dtype=np.float32)[None, :] - dx_arr[:, None]
+            x0 = np.floor(src_x).astype(np.int32)
+            t = (src_x - x0)[..., None]
+            x1 = x0 + 1
+            m0, m1 = (x0 >= 0) & (x0 < W), (x1 >= 0) & (x1 < W)
+            row_idx = np.arange(H, dtype=np.int32)[:, None]
+            interp = premult[row_idx, np.clip(x0, 0, W - 1)] * m0[..., None] * (1.0 - t) + premult[row_idx, np.clip(x1, 0, W - 1)] * m1[..., None] * t
+            alpha_out = np.clip(interp[..., 3:4], 0.0, 255.0)
+            rgb_out = np.where(alpha_out > 1e-3, interp[..., :3] * (255.0 / np.maximum(alpha_out, 1e-3)), 0.0)
+            return Image.fromarray(np.clip(np.rint(np.concatenate([rgb_out, alpha_out], axis=-1)), 0, 255).astype(np.uint8), mode="RGBA")
+
+        return [views[0], _shift_rows_premult(views[1], dx), views[2], _shift_rows_premult(views[3], dx)]
+    except Exception:  # noqa: BLE001
+        return views
+
+
+def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
+    if len(rgba_views) != 4:
+        return rgba_views
+    views = list(rgba_views)
+    try:
+        W, H = 128, 128
+        arrs = [np.array(im.convert("RGBA").resize((W, H), Image.Resampling.BILINEAR)) for im in views]
+        masks = [(a[..., 3] >= 128) if int((a[..., 3] < 128).sum()) > 200 else (a[..., :3].min(axis=2) < 244) for a in arrs]
+        feats = []
+        for a in arrs:
+            rgb = a[..., :3].astype(np.float32)
+            chrom = rgb / (rgb.sum(axis=2, keepdims=True) + 45.0) * 255.0
+            vgrad = np.zeros_like(rgb)
+            vgrad[1:-1] = np.abs(rgb[2:] - rgb[:-2]) * 0.6
+            feats.append(np.concatenate([rgb * 0.35, chrom * 0.55, vgrad * 0.25], axis=2))
+
+        def _find_core_col(m: np.ndarray, rad: int, hint_x: Optional[int] = None, max_dev: int = 16) -> int:
+            h_m, w_m = m.shape
+            occ = m.astype(np.int32).sum(axis=0)
+            best_x, best_s = w_m // 2, -1
+            margin = max(2, w_m // 16)
+            for xx in range(margin, w_m - margin):
+                if hint_x is not None and abs(xx - hint_x) > max_dev:
+                    continue
+                s_val = int(occ[max(0, xx - rad) : min(w_m, xx + rad + 1)].sum())
+                if s_val > best_s:
+                    best_s, best_x = s_val, xx
+            return best_x
+
+        core_x0 = _find_core_col(masks[0], rad=5)
+        core_x2 = _find_core_col(masks[2], rad=5, hint_x=(W - 1 - core_x0), max_dev=16)
+        as_is_cost, swapped_cost = 0.0, 0.0
+        for y in range(6, W - 6):
+            xs = [np.where(m[y])[0] for m in masks]
+            if any(len(x) < 4 for x in xs):
+                continue
+            f_v = feats[0][y, xs[0][max(0, int(len(xs[0]) * 0.28)) : max(1, int(math.ceil(len(xs[0]) * 0.72)))]].mean(axis=0)
+            b_v = feats[2][y, xs[2][max(0, int(len(xs[2]) * 0.28)) : max(1, int(math.ceil(len(xs[2]) * 0.72)))]].mean(axis=0)
+            fb_diff = float(np.linalg.norm(f_v - b_v))
+            half_c = max(3, min(10, int(round(0.16 * min(len(xs[0]), len(xs[2]))))))
+            c0_fg = xs[0][(xs[0] >= core_x0 - half_c) & (xs[0] <= core_x0 + half_c)]
+            c2_fg = xs[2][(xs[2] >= core_x2 - half_c) & (xs[2] <= core_x2 + half_c)]
+            if len(c0_fg) >= 3 and len(c2_fg) >= 3:
+                f_core, b_core = feats[0][y, c0_fg].mean(axis=0), feats[2][y, c2_fg].mean(axis=0)
+                if float(np.linalg.norm(f_core - b_core)) > fb_diff:
+                    f_v, b_v, fb_diff = f_core, b_core, float(np.linalg.norm(f_core - b_core))
+            if fb_diff <= 5.0:
+                continue
+            k1 = max(2, int(round(len(xs[1]) * 0.28)))
+            k3 = max(2, int(round(len(xs[3]) * 0.28)))
+            q1_l, q1_r = feats[1][y, xs[1][:k1]].mean(axis=0), feats[1][y, xs[1][-k1:]].mean(axis=0)
+            q3_l, q3_r = feats[3][y, xs[3][:k3]].mean(axis=0), feats[3][y, xs[3][-k3:]].mean(axis=0)
+            wt = (fb_diff - 5.0) ** 2
+            as_is_cost += float(np.linalg.norm(q1_l - f_v) + np.linalg.norm(q1_r - b_v) + np.linalg.norm(q3_r - f_v) + np.linalg.norm(q3_l - b_v)) * wt
+            swapped_cost += float(np.linalg.norm(q1_r - f_v) + np.linalg.norm(q1_l - b_v) + np.linalg.norm(q3_l - f_v) + np.linalg.norm(q3_r - b_v)) * wt
+
+        px_ratio = swapped_cost / max(1e-6, as_is_cost) if as_is_cost > 0 else 1.0
+        dino_delta: Optional[float] = None
+        if _SHARED_DINO_REF is not None and torch.cuda.is_available():
+            try:
+                dev = next(_SHARED_DINO_REF.parameters()).device
+                mean_t = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
+                std_t = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
+                batch_imgs, masks32 = [], []
+                for im in views:
+                    im512 = im.convert("RGBA").resize((512, 512), Image.Resampling.BILINEAR)
+                    np512 = np.array(im512, dtype=np.float32) / 255.0
+                    a512 = np512[..., 3:4]
+                    batch_imgs.append(torch.from_numpy(np512[..., :3] * a512 + (1.0 - a512)).permute(2, 0, 1))
+                    masks32.append(np.array(im512.getchannel(3).resize((32, 32), Image.Resampling.NEAREST)) > 128)
+                inp_t = (torch.stack(batch_imgs, dim=0).to(dev) - mean_t) / std_t
+                with torch.inference_mode():
+                    out_d = _SHARED_DINO_REF(pixel_values=inp_t).last_hidden_state
+                sp_tokens = F.normalize(out_d[:, -1024:, :].reshape(4, 32, 32, -1), dim=-1).cpu()
+                core_d0 = _find_core_col(masks32[0], rad=1)
+                core_d2 = _find_core_col(masks32[2], rad=1, hint_x=(31 - core_d0), max_dev=4)
+                sim_asis, sim_swap, n_rows = 0.0, 0.0, 0
+                for r in range(3, 29):
+                    xs_d = [np.where(masks32[i][r])[0] for i in range(4)]
+                    if any(len(x) < 2 for x in xs_d):
+                        continue
+                    c0d = core_d0 if bool(masks32[0][r, core_d0]) else int(xs_d[0][len(xs_d[0]) // 2])
+                    c2d = core_d2 if bool(masks32[2][r, core_d2]) else int(xs_d[2][len(xs_d[2]) // 2])
+                    f_tok = F.normalize(sp_tokens[0, r, max(0, c0d - 1) : min(32, c0d + 2)].mean(0), dim=0)
+                    b_tok = F.normalize(sp_tokens[2, r, max(0, c2d - 1) : min(32, c2d + 2)].mean(0), dim=0)
+                    if float((f_tok * b_tok).sum()) > 0.88:
+                        continue
+                    q1_lt, q1_rt = F.normalize(sp_tokens[1, r, xs_d[1][:2]].mean(0), dim=0), F.normalize(sp_tokens[1, r, xs_d[1][-2:]].mean(0), dim=0)
+                    q3_lt, q3_rt = F.normalize(sp_tokens[3, r, xs_d[3][:2]].mean(0), dim=0), F.normalize(sp_tokens[3, r, xs_d[3][-2:]].mean(0), dim=0)
+                    sim_asis += float((q1_lt * f_tok).sum() + (q1_rt * b_tok).sum() + (q3_rt * f_tok).sum() + (q3_lt * b_tok).sum())
+                    sim_swap += float((q1_rt * f_tok).sum() + (q1_lt * b_tok).sum() + (q3_lt * f_tok).sum() + (q3_rt * b_tok).sum())
+                    n_rows += 1
+                if n_rows > 0:
+                    dino_delta = (sim_asis - sim_swap) / float(n_rows)
+            except Exception:  # noqa: BLE001
+                pass
+
+        should_swap = ((px_ratio < 0.86 and dino_delta <= 0.02) or (px_ratio < 1.08 and dino_delta < -0.03)) if dino_delta is not None else (px_ratio < 0.86)
+        if should_swap:
+            views = [views[0], views[3], views[2], views[1]]
+    except Exception:  # noqa: BLE001
+        pass
+
+    views = _align_side_profiles_projective_consistency(views)
+    views = _clip_rear_view_phantom_overhang(views)
+    return views
+
+
+def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optional[List[Any]] = None) -> Dict[str, Any]:
+    v_count = len(rgba_views)
+    if not transforms_override and v_count == 4:
+        rgba_views = [rgba_views[0], rgba_views[0], rgba_views[1], rgba_views[2], rgba_views[3]]
+        v_count = 5
+        mats = [CANONICAL_TRANSFORMS_4[0], CANONICAL_TRANSFORMS_4[0], CANONICAL_TRANSFORMS_4[1], CANONICAL_TRANSFORMS_4[2], CANONICAL_TRANSFORMS_4[3]]
+    elif transforms_override and len(transforms_override) >= v_count:
+        mats = transforms_override[:v_count]
+    elif v_count == 2:
+        mats = [CANONICAL_TRANSFORMS_4[0], CANONICAL_TRANSFORMS_4[2]]
+    elif v_count == 3:
+        mats = [CANONICAL_TRANSFORMS_4[0], CANONICAL_TRANSFORMS_4[1], CANONICAL_TRANSFORMS_4[3]]
+    else:
+        mats = CANONICAL_TRANSFORMS_4[:v_count]
+
+    transform_matrix = torch.tensor(mats, dtype=torch.float32)[None]
+    camera_angle_x = torch.tensor([CANONICAL_CAMERA_ANGLE_X] * v_count, dtype=torch.float32)[None]
+    camera_distance = torch.norm(transform_matrix[:, :, :3, 3], dim=-1)
+    images = {sz: torch.stack([_to_cond_tensor(im, sz, lift_black_floor=False) for im in rgba_views], dim=0)[None] for sz in (512, 1024)}
+    geom_images = {sz: torch.stack([_to_cond_tensor(im, sz, lift_black_floor=True) for im in rgba_views], dim=0)[None] for sz in (512, 1024)}
+    return {
+        "images": images,
+        "geom_images": geom_images,
+        "camera_angle_x": camera_angle_x,
+        "camera_distance": camera_distance,
+        "transform_matrix": transform_matrix,
+        "mesh_scale": 1.0,
+        "view_names": [f"view_{i}" for i in range(v_count)],
+    }
+
+
+def _activate_mv_flow(mv_pipe: Any, active_key: str) -> None:
+    if not _should_offload():
+        return
+    all_shape_keys = ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024")
+    inactive = tuple(k for k in all_shape_keys if k != active_key)
+    _move_modules(mv_pipe, inactive, (), "cpu")
+    gc.collect()
+    torch.cuda.empty_cache()
+    _move_modules(mv_pipe, (active_key,), (), "cuda")
+
+
+@torch.no_grad()
+def _run_mv_turbo_hq(
+    mv_pipe: Any,
+    rgba_views: List[Image.Image],
+    raw_transforms: Any,
+    glb_path: str,
+    seed: int,
+    decimation_target: int,
+    texture_size: int,
+    skip_texture: bool,
+    max_tokens: int,
+    ss_params: Dict[str, Any],
+    shape_params: Dict[str, Any],
+    tex_params: Dict[str, Any],
+    req_opts: Dict[str, Any],
+) -> Dict[str, Any]:
+    from pixal3d.modules.sparse import SparseTensor
+    from sprint3d.export.glb import export_glb
+    from sprint3d.mesh import bake, tiled_path
+    from sprint3d.mesh.bvh import bvh_class
+    from sprint3d.mesh.simplify import mesh_module
+    from sprint3d.runtime.timing import StageTimer
+    from sprint3d.stages import texture as s3d_texture
+
+    timer = StageTimer()
+    stats: Dict[str, Any] = {}
+    prev_opts = getattr(_REQ_CTX, "opts", None)
+    _REQ_CTX.opts = req_opts
+    _restore_mv_for_shape_stage(mv_pipe)
+
+    try:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        req_started = time.perf_counter()
+
+        def _prep_mv():
+            is_can4 = len(rgba_views) == 4 and (
+                not raw_transforms
+                or (
+                    isinstance(raw_transforms, list)
+                    and len(raw_transforms) == 4
+                    and float(np.max(np.abs(np.asarray(raw_transforms, dtype=np.float32) - np.asarray(CANONICAL_TRANSFORMS_4, dtype=np.float32)))) < 1e-3
+                )
+            )
+            if is_can4 or not raw_transforms:
+                v_clean = _canonicalize_mv_views(rgba_views)
+                t_arg = None
+                mv_front_512 = v_clean[0].convert("RGBA").resize((512, 512), Image.Resampling.BILINEAR)
+                mv_front_cam = {"camera_angle_x": CANONICAL_CAMERA_ANGLE_X, "distance": CANONICAL_RADIUS, "mesh_scale": 1.0}
+                req_opts["silhouette_rgba"] = mv_front_512
+                req_opts["silhouette_camera_params"] = mv_front_cam
+            else:
+                v_clean = _clip_rear_view_phantom_overhang(_align_side_profiles_projective_consistency(rgba_views))
+                t_arg = raw_transforms
+            return v_clean, _build_mv_bundle(v_clean, t_arg)
+
+        rgba_views_aligned, mv_bundle = timer.timed("preprocess_s", _prep_mv)
+        req_opts["aligned_mv_views"] = rgba_views_aligned
+        dev = mv_pipe.device
+        cam_angle_x = mv_bundle["camera_angle_x"]
+        cam_dist = mv_bundle["camera_distance"]
+        mesh_scale = mv_bundle["mesh_scale"]
+
+        # Stage 1: Sparse Structure 64^3 -> 32^3
+        _activate_mv_flow(mv_pipe, "sparse_structure_flow_model")
+        cond_ss = timer.timed(
+            "ss_condition_s",
+            lambda: mv_pipe.get_proj_cond_ss([mv_bundle], camera_angle_x=cam_angle_x, distance=cam_dist, mesh_scale=mesh_scale),
+        )
+        torch.manual_seed(seed)
+        ss_flow = mv_pipe.models["sparse_structure_flow_model"]
+
+        def _ss_roll():
+            noise = torch.randn(1, ss_flow.in_channels, ss_flow.resolution, ss_flow.resolution, ss_flow.resolution, device=dev)
+            merged = {**mv_pipe.sparse_structure_sampler_params, **ss_params}
+            ctx = s3d_texture.texture_projection_reuse(ss_flow, max_bytes=320 * 1024**2)
+            with ctx:
+                return mv_pipe.sparse_structure_sampler.sample(ss_flow, noise, **cond_ss, **merged, verbose=False).samples
+
+        z_s = timer.timed("ss_rollout_s", _ss_roll)
+
+        def _ss_dec():
+            decoded = mv_pipe.models["sparse_structure_decoder"](z_s) > 0
+            try:
+                arr = decoded[:, 0].detach().cpu().numpy().astype(bool)
+                cleaned_b, d_vox = _clean_occupancy_grid_3d(arr[0], max_hole_area=9, min_component_voxels=8)
+                sil_delta = 0
+                if req_opts.get("silhouette_rgba") is not None and req_opts.get("silhouette_camera_params") is not None:
+                    cleaned_b, sil_delta = _enforce_stage1_silhouette_solid(
+                        cleaned_b,
+                        np.array(req_opts["silhouette_rgba"])[:, :, 3],
+                        req_opts["silhouette_camera_params"],
+                    )
+                arr[0] = cleaned_b
+                decoded = torch.from_numpy(arr[:, None]).to(device=decoded.device, dtype=torch.bool)
+                req_opts.setdefault("hq_diagnostics", {})["stage1_voxel_delta"] = int(d_vox + sil_delta)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[sprint3d-mv] Stage-1 cleanup notice: {exc}", flush=True)
+            ratio = int(decoded.shape[2]) // 32
+            if ratio > 1:
+                decoded = F.max_pool3d(decoded.float(), ratio, ratio, 0) > 0.5
+            return torch.argwhere(decoded)[:, [0, 2, 3, 4]].int()
+
+        ss_coords = timer.timed("ss_decode_support_s", _ss_dec)
+        if int(ss_coords.shape[0]) == 0:
+            raise RuntimeError("MV sparse structure is empty")
+        stats["ss_tokens"] = int(ss_coords.shape[0])
+        del cond_ss, z_s
+        torch.cuda.empty_cache()
+
+        # Stage 2: Coarse Shape 512
+        _activate_mv_flow(mv_pipe, "shape_slat_flow_model_512")
+        cond_lr = timer.timed(
+            "lr_condition_s",
+            lambda: mv_pipe.get_proj_cond_shape(
+                mv_pipe.image_cond_model_shape_512, [mv_bundle], ss_coords, camera_angle_x=cam_angle_x, distance=cam_dist, mesh_scale=mesh_scale
+            ),
+        )
+        flow_512 = mv_pipe.models["shape_slat_flow_model_512"]
+
+        def _lr_roll():
+            noise_lr = SparseTensor(feats=torch.randn(ss_coords.shape[0], flow_512.in_channels, device=dev), coords=ss_coords)
+            merged = {**mv_pipe.shape_slat_sampler_params, **shape_params}
+            kv_ctx = _SPARSE_FLOW_KV_SCOPE_FN(flow_512, ss_coords) if _SPARSE_FLOW_KV_SCOPE_FN else contextlib.nullcontext()
+            with kv_ctx:
+                return mv_pipe.shape_slat_sampler.sample(flow_512, noise_lr, **cond_lr, **merged, verbose=False).samples
+
+        lr_slat = timer.timed("lr_rollout_s", _lr_roll)
+        std_lr = torch.tensor(mv_pipe.shape_slat_normalization["std"], device=dev, dtype=torch.float32)[None]
+        mean_lr = torch.tensor(mv_pipe.shape_slat_normalization["mean"], device=dev, dtype=torch.float32)[None]
+        lr_slat = SparseTensor(feats=lr_slat.feats.float() * std_lr + mean_lr, coords=lr_slat.coords)
+        del cond_lr
+        torch.cuda.empty_cache()
+
+        # Stage 3a: Upsample 512 -> 1536 cascade support
+        def _hr_sup():
+            hr_c = mv_pipe.models["shape_slat_decoder"].upsample(lr_slat, upsample_times=4)
+            act_res = 1536
+            while True:
+                g_res = act_res // 16
+                q_c = torch.cat([hr_c[:, :1], ((hr_c[:, 1:] + 0.5) / 512.0 * g_res).int()], dim=1)
+                u_c = q_c.unique(dim=0)
+                if u_c.shape[0] < max_tokens or act_res == 1024:
+                    return u_c.int(), act_res
+                act_res -= 128
+
+        hr_coords_unique, actual_hr_res = timer.timed("hr_upsample_support_s", _hr_sup)
+        actual_grid_res = actual_hr_res // 16
+        stats["hr_tokens"] = int(hr_coords_unique.shape[0])
+        stats["resolution"] = int(actual_hr_res)
+        del lr_slat
+        torch.cuda.empty_cache()
+
+        # Stage 3b: Fine Shape 1024/1536
+        _activate_mv_flow(mv_pipe, "shape_slat_flow_model_1024")
+        cond_hr = timer.timed(
+            "hr_condition_s",
+            lambda: mv_pipe.get_proj_cond_shape(
+                mv_pipe.image_cond_model_shape_1024,
+                [mv_bundle],
+                hr_coords_unique,
+                camera_angle_x=cam_angle_x,
+                distance=cam_dist,
+                mesh_scale=mesh_scale,
+                grid_resolution_override=actual_grid_res,
+            ),
+        )
+        flow_1024 = mv_pipe.models["shape_slat_flow_model_1024"]
+
+        def _hr_roll():
+            noise_hr = SparseTensor(feats=torch.randn(hr_coords_unique.shape[0], flow_1024.in_channels, device=dev), coords=hr_coords_unique)
+            merged = {**mv_pipe.shape_slat_sampler_params, **shape_params}
+            kv_ctx = _SPARSE_FLOW_KV_SCOPE_FN(flow_1024, hr_coords_unique) if _SPARSE_FLOW_KV_SCOPE_FN else contextlib.nullcontext()
+            with kv_ctx:
+                return mv_pipe.shape_slat_sampler.sample(flow_1024, noise_hr, **cond_hr, **merged, verbose=False).samples
+
+        hr_slat = timer.timed("hr_rollout_s", _hr_roll)
+        std_s = torch.tensor(mv_pipe.shape_slat_normalization["std"], device=dev, dtype=torch.float32)[None]
+        mean_s = torch.tensor(mv_pipe.shape_slat_normalization["mean"], device=dev, dtype=torch.float32)[None]
+        shape_slat = SparseTensor(feats=hr_slat.feats.float() * std_s + mean_s, coords=hr_slat.coords)
+        del cond_hr, hr_slat, hr_coords_unique
+
+        # Offload all 3 shape flow models to CPU before decode_shape_slat + CelloCut 1024 + 4K bake (~23 GiB free VRAM!)
+        if _should_offload():
+            _move_modules(
+                mv_pipe,
+                ("sparse_structure_flow_model", "shape_slat_flow_model_512", "shape_slat_flow_model_1024"),
+                (),
+                "cpu",
+            )
+        torch.cuda.empty_cache()
+
+        # Stage 4: Optional Tex 1024 BEFORE decode_shape_slat (avoids 5.5 GiB `subs` + 1.8 GiB `gpu_ctx` overlap!),
+        # followed by decode_shape_slat -> immediate `decode_tex_slat` (`del subs` right away) -> TURBO HQ v8 CelloCut 1024
+        prep_timings: Dict[str, Any] = {}
+        mesh_mod = mesh_module(False)
+        bvh_cls = bvh_class(True)
+
+        if skip_texture:
+            meshes, subs = timer.timed("shape_decode_s", lambda: mv_pipe.decode_shape_slat(shape_slat, actual_hr_res))
+            if isinstance(subs, list):
+                for _sub in subs:
+                    if hasattr(_sub, "clear_spatial_cache"):
+                        _sub.clear_spatial_cache()
+                subs.clear()
+            del subs
+            if hasattr(shape_slat, "clear_spatial_cache"):
+                shape_slat.clear_spatial_cache()
+            del shape_slat
+            torch.cuda.empty_cache()
+
+            if len(meshes) != 1:
+                raise RuntimeError(f"expected 1 decoded MV mesh, got {len(meshes)}")
+            source_mesh = meshes[0]
+            timer.timed("shape_fill_holes_s", source_mesh.fill_holes)
+            stats["source_vertices"] = int(source_mesh.vertices.shape[0])
+            stats["source_faces"] = int(source_mesh.faces.shape[0])
+            span_started = time.perf_counter()
+
+            import trimesh
+            import trimesh.visual
+
+            gpu_ctx = timer.timed(
+                "glb_gpu_phase_s",
+                lambda: bake.geometry_gpu_phase(
+                    source_mesh.vertices,
+                    source_mesh.faces,
+                    actual_hr_res,
+                    decimation_target,
+                    0,
+                    mesh_module=mesh_mod,
+                    bvh_cls=bvh_cls,
+                    remesh_divisor=1,
+                    fast_simplify=False,
+                    gpu_charts=True,
+                    timings=prep_timings,
+                ),
+            )
+
+            def _finish_mv_clay():
+                cm_fin = gpu_ctx["mesh"]
+                n_gpu_loc = None
+                if hasattr(cm_fin, "compute_vertex_normals") and hasattr(cm_fin, "read_vertex_normals"):
+                    try:
+                        cm_fin.compute_vertex_normals()
+                        n_gpu_loc = cm_fin.read_vertex_normals()
+                    except Exception:  # noqa: BLE001
+                        n_gpu_loc = None
+                v_g, f_g = cm_fin.read()
+                v_np = v_g.detach().cpu().numpy().astype(np.float32, copy=True)
+                f_np = f_g.detach().cpu().numpy().astype(np.int32, copy=True)
+                n_np = n_gpu_loc.detach().cpu().numpy().astype(np.float32, copy=True) if n_gpu_loc is not None else None
+                v_np[:, 1], v_np[:, 2] = v_np[:, 2].copy(), -v_np[:, 1].copy()
+                if n_np is not None and n_np.shape == v_np.shape:
+                    n_np[:, 1], n_np[:, 2] = n_np[:, 2].copy(), -n_np[:, 1].copy()
+                clay_mat = trimesh.visual.material.PBRMaterial(
+                    baseColorFactor=np.array([188, 196, 208, 255], dtype=np.uint8),
+                    metallicFactor=0.06,
+                    roughnessFactor=0.44,
+                    alphaMode="OPAQUE",
+                    doubleSided=True,
+                )
+                um = trimesh.Trimesh(
+                    vertices=v_np,
+                    faces=f_np,
+                    vertex_normals=n_np,
+                    process=False,
+                    visual=trimesh.visual.TextureVisuals(material=clay_mat),
+                )
+                if n_np is None:
+                    _ = um.vertex_normals
+                return um
+
+            output = timer.timed("glb_finish_s", _finish_mv_clay)
+            timer.record("to_glb_s", time.perf_counter() - span_started)
+            del meshes, source_mesh, gpu_ctx
+        else:
+            span_started = time.perf_counter()
+            cond_tex = timer.timed(
+                "tex_condition_s",
+                lambda: mv_pipe.get_proj_cond_shape(
+                    mv_pipe.image_cond_model_tex_1024,
+                    [mv_bundle],
+                    shape_slat.coords,
+                    camera_angle_x=cam_angle_x,
+                    distance=cam_dist,
+                    mesh_scale=mesh_scale,
+                    grid_resolution_override=actual_grid_res,
+                ),
+            )
+            tex_flow = mv_pipe.models["tex_slat_flow_model_1024"]
+
+            def _tex_roll():
+                merged_tex = {**mv_pipe.tex_slat_sampler_params, **tex_params}
+                kv_ctx = _SPARSE_FLOW_KV_SCOPE_FN(tex_flow, shape_slat.coords) if _SPARSE_FLOW_KV_SCOPE_FN else contextlib.nullcontext()
+                with kv_ctx:
+                    return mv_pipe.sample_tex_slat(cond_tex, tex_flow, shape_slat, merged_tex)
+
+            tex_slat = timer.timed("tex_rollout_s", _tex_roll)
+            del cond_tex
+            torch.cuda.empty_cache()
+
+            t_sdec0 = time.perf_counter()
+            meshes, subs = timer.timed("shape_decode_s", lambda: mv_pipe.decode_shape_slat(shape_slat, actual_hr_res))
+            if hasattr(shape_slat, "clear_spatial_cache"):
+                shape_slat.clear_spatial_cache()
+            del shape_slat
+            torch.cuda.empty_cache()
+
+            if len(meshes) != 1:
+                raise RuntimeError(f"expected 1 decoded MV mesh, got {len(meshes)}")
+            source_mesh = meshes[0]
+            timer.timed("shape_fill_holes_s", source_mesh.fill_holes)
+            shape_dec_span = time.perf_counter() - t_sdec0
+            stats["source_vertices"] = int(source_mesh.vertices.shape[0])
+            stats["source_faces"] = int(source_mesh.faces.shape[0])
+
+            tex_voxels = timer.timed("tex_decode_s", lambda: mv_pipe.decode_tex_slat(tex_slat, subs))
+            if isinstance(subs, list):
+                for _sub in subs:
+                    if hasattr(_sub, "clear_spatial_cache"):
+                        _sub.clear_spatial_cache()
+                subs.clear()
+            if hasattr(tex_slat, "clear_spatial_cache"):
+                tex_slat.clear_spatial_cache()
+            del tex_slat, subs
+            torch.cuda.empty_cache()
+
+            launch_cfg = bake.fixed_bake_launch_config()
+            with launch_cfg:
+                gpu_ctx = timer.timed(
+                    "glb_gpu_phase_s",
+                    lambda: bake.geometry_gpu_phase(
+                        source_mesh.vertices,
+                        source_mesh.faces,
+                        actual_hr_res,
+                        decimation_target,
+                        texture_size,
+                        mesh_module=mesh_mod,
+                        bvh_cls=bvh_cls,
+                        remesh_divisor=1,
+                        fast_simplify=False,
+                        gpu_charts=True,
+                        timings=prep_timings,
+                    ),
+                )
+                del meshes, source_mesh
+                torch.cuda.empty_cache()
+
+                try:
+                    uv = bake.geometry_uv_phase(gpu_ctx, prep_timings)
+                except Exception as uv_exc:  # noqa: BLE001
+                    print(f"[sprint3d-mv] GPU UV atlas notice ({uv_exc}), falling back to tiled xatlas", flush=True)
+                    from sprint3d.mesh.tiled_path import compute_charts
+
+                    cm_t = gpu_ctx["mesh"]
+                    nv, nc, cvmap, cf, cvo, cfo = compute_charts(cm_t, fast=False)
+                    gpu_ctx["new_vertices_cpu"] = nv.cpu()
+                    gpu_ctx["chart_vertices"] = nv[cvmap].cpu()
+                    gpu_ctx["chart_faces"] = cf.cpu()
+                    gpu_ctx["chart_vmap"] = cvmap.cpu()
+                    gpu_ctx["chart_vertex_offset"] = cvo.cpu()
+                    gpu_ctx["chart_face_offset"] = cfo.cpu()
+                    gpu_ctx["num_charts"] = nc
+                    uv = tiled_path.uv_phase(gpu_ctx, prep_timings, fast_split_gather=True)
+
+                geom = timer.timed("glb_finish_s", lambda: bake.geometry_finish(gpu_ctx, uv, prep_timings))
+                voxel = tex_voxels[0]
+                output, bake_timings = timer.timed(
+                    "glb_bake_finalize_s",
+                    lambda: bake.bake_and_finalize(
+                        geom,
+                        attr_volume=voxel.feats,
+                        coords=voxel.coords[:, 1:],
+                        attr_layout=mv_pipe.pbr_attr_layout,
+                        on_texture=None,
+                    ),
+                )
+                stats["bake_timings"] = bake_timings
+                timer.record("to_glb_s", max(0.0, (time.perf_counter() - span_started) - shape_dec_span))
+                del tex_voxels, voxel, gpu_ctx, uv, geom
+
+        stats["output_vertices"] = int(len(output.vertices))
+        stats["output_faces"] = int(len(output.faces))
+        stats["mesh_timings"] = prep_timings
+        timer.timed("export_s", lambda: export_glb(output, glb_path, lean=not skip_texture))
+        timer.record("e2e_s", time.perf_counter() - req_started)
+        stats["cuda_peak_allocated_mib"] = round(torch.cuda.max_memory_allocated() / 2**20, 1)
+        return {"timings": timer.summary(), "stats": stats}
+    finally:
+        _REQ_CTX.opts = prev_opts
+        _restore_mv_for_shape_stage(mv_pipe)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _run_node_glb_postprocess(
+    raw_glb_path: str,
+    workdir: str,
+    rgba_views: Optional[List[Image.Image]],
+    is_mv: bool,
+    skip_texture: bool,
+) -> Optional[Tuple[str, Optional[Dict[str, Any]], float]]:
+    post_cli = "/app/glb_postprocess_cli.cjs"
+    if not os.path.isfile(post_cli):
+        return None
+    t_post = time.time()
+    view_paths: List[str] = []
+    if is_mv and not skip_texture and rgba_views:
+        for vi, vim in enumerate(rgba_views[:4]):
+            vp = os.path.join(workdir, f"v{vi}.png")
+            vim.save(vp)
+            view_paths.append(vp)
+    job_json_path = os.path.join(workdir, "post_job.json")
+    out_glb_path = os.path.join(workdir, "model_final.glb")
+    with open(job_json_path, "w", encoding="utf-8") as jf:
+        json.dump(
+            {
+                "rawGlbPath": raw_glb_path,
+                "outGlbPath": out_glb_path,
+                "viewPaths": view_paths,
+                "isPixal3D": True,
+                "isPaint": False,
+            },
+            jf,
+        )
+    env = {**os.environ}
+    if os.path.isdir("/opt/glb-post/node_modules"):
+        env["NODE_PATH"] = "/opt/glb-post/node_modules"
+    subprocess.run(
+        ["node", "--max-old-space-size=4096", post_cli, job_json_path],
+        env=env,
+        timeout=240,
+        check=True,
+    )
+    with open(job_json_path + ".result.json", "r", encoding="utf-8") as rf:
+        post_res = json.load(rf)
+    return out_glb_path, post_res.get("stats"), round(time.time() - t_post, 2)
 
 
 def _set_lora_enabled(flow_model: Any, enabled: bool) -> None:
@@ -2422,11 +3783,16 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     is_first_job = _JOBS_SERVED == 1
 
     if inp.get("warmup_only"):
-        load_model()
+        warm_mode = str(inp.get("warmup_mode") or os.environ.get("PRELOAD_PIPELINE_MODE", "mv")).strip().lower()
+        if warm_mode == "mv" and _has_mv_weights():
+            load_mv_pipeline()
+        else:
+            load_model()
         out_warm: Dict[str, Any] = {
             "ok": True,
-            "engine": "sprint3d",
+            "engine": "sprint3d_turbo_hq_v8",
             "warmed": True,
+            "active_mode": "mv" if _MV_PIPE is not None else ("single" if _MODEL is not None else None),
             "is_first_job": is_first_job,
             "boot_metrics": _BOOT_METRICS,
             "elapsed_sec": round(time.time() - t_start, 2),
@@ -2435,13 +3801,16 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             out_warm["autotune_cache_gz_base64"] = _export_autotune_cache_b64()
         return out_warm
 
+    views_input = inp.get("views")
+    is_mv = isinstance(views_input, list) and len(views_input) >= 2
+
     mode = str(inp.get("mode") or "hybrid_g5").strip().lower()
     if mode not in ("students_hq", "hybrid_fine_g5", "hybrid_g5", "stock"):
         mode = "hybrid_g5"
-    is_stock = mode == "stock"
+    is_stock = (mode == "stock") and not is_mv
 
     randomize_seed = bool(inp.get("randomize_seed", False))
-    seed = random.randint(0, 2**31 - 1) if randomize_seed else int(inp.get("seed", DEFAULT_SEED))
+    seed = random.randint(0, 2**31 - 1) if randomize_seed or inp.get("seed") is None else int(inp.get("seed", DEFAULT_SEED))
     seed_all_stages = bool(inp.get("seed_all_stages", (seed != DEFAULT_SEED) and not is_stock))
     raw_tex_size = int(inp.get("texture_size", DEFAULT_TEXTURE))
     skip_texture = bool(inp.get("skip_texture", False)) or raw_tex_size <= 0
@@ -2450,144 +3819,265 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     object_id = str(inp.get("object_id") or "obj")
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
+    output_glb_path = str(inp.get("output_glb_path") or "").strip()
+    save_raw_glb_path = str(inp.get("save_raw_glb_path") or "").strip()
+    finalize_glb = bool(inp.get("finalize_glb", True))
 
-    raw_img = load_input_image(str(inp.get("image") or ""))
-    if not _has_alpha_cutout(raw_img):
-        raise ValueError("Sprint3D worker needs an RGBA cutout (transparent background); RMBG-2.0 is not available")
-
-    if bool(inp.get("sanitize_cutout", not is_stock)):
-        raw_img = _strip_cast_ground_shadow_rgba(_sanitize_cutout_rgba(raw_img))
-
-    # Keep the clean studio-lit cutout (before `color_ref_image` Oklab transfer) for 3D geometry extraction so harsh
-    # original-photo shadows are never re-injected into `SS + Shape 512/1536`, while `Tex 1024` gets true photo colors!
-    geom_base_img = raw_img
-
-    color_ref_raw = str(inp.get("color_ref_image") or "").strip()
-    color_harmonized = False
-    if color_ref_raw and not is_stock and not skip_texture:
-        ref_img = load_input_image(color_ref_raw)
-        raw_img = _harmonize_cutout_to_ref_oklab(raw_img, ref_img)
-        color_harmonized = True
-
-    model = load_model()
-    from sprint3d import config as s3d_config
-
-    s3d_config.EXPORT = s3d_config.ExportSettings(decimation_target=decimation_target, texture_size=texture_size)
-
-    use_teacher_texture = bool(inp.get("use_teacher_texture", not is_stock))
-    disable_list: List[str] = ["mesh_prep_worker_thread", "texture_side_stream", "fold_lora_fine_shape"]
-    if skip_texture:
-        disable_list.append("lean_glb_writer")
-    if not is_stock:
-        # `_memo_manual_cast` leak is patched in `_install_hq_patches`, so `texture_kv_reuse` and
-        # `texture_projection_reuse` run safely at full speed; keep stock `cumesh` QEM simplify (+0.45s) for clean manifold genus!
-        disable_list.extend(["adaptive_remesh", "fast_gpu_simplify"])
-    if use_teacher_texture:
-        disable_list.append("texture_student")
-    if mode == "hybrid_fine_g5":
-        disable_list.append("fine_shape_student")
-    elif mode == "hybrid_g5":
-        disable_list.extend(["structure_student", "coarse_shape_student", "fine_shape_student"])
-    if isinstance(inp.get("disable_levers"), list):
-        for lv_name in inp["disable_levers"]:
-            if isinstance(lv_name, str) and lv_name not in disable_list:
-                disable_list.append(lv_name)
-
-    req_levers = s3d_config.Levers().with_disabled(disable_list)
-    teacher_guidance = float(inp.get("teacher_guidance", 5.0))
-    teacher_steps = max(4, min(30, int(inp.get("teacher_steps", 12))))
-    teacher_tex_steps = max(4, min(20, int(inp.get("teacher_texture_steps", 12))))
-    default_max_tokens = 49_152 if is_stock else 57_344
-    max_tokens = max(24_576, min(65_536, int(inp.get("max_num_tokens", default_max_tokens))))
-
-    ss_seed = seed if seed_all_stages else 42
-    lr_seed = ((seed * 1315423911) & 0x7FFFFFFF) if seed_all_stages else 0
-    req_sampling = dataclasses.replace(
-        model.config.sampling,
-        structure_noise_seed=ss_seed,
-        coarse_noise_seed=lr_seed,
-        teacher_structure_steps=teacher_steps,
-        teacher_shape_steps=teacher_steps,
-        teacher_texture_steps=teacher_tex_steps,
-        hr_max_tokens=max_tokens,
-    )
-
-    # S-curve shadow-toe lift (x + 0.15 * (1 - x)^4): prevents pitch-black shadows/ankles/eyes/hair/tires from being
-    # carved as (0,0,0) empty air while preserving 93-99% of native midtone & highlight relief contrast!
-    lift_black_floor = bool(inp.get("lift_black_floor", not is_stock))
-    black_floor = float(inp.get("black_floor", 0.15))
-    enhance_front = bool(inp.get("enhance_front_texture", not is_stock))
-    solid_remesh = bool(inp.get("solid_remesh", not is_stock))
+    solid_remesh = bool(inp.get("solid_remesh", bool(inp.get("remesh", not is_stock))))
     stage1_cleanup = bool(inp.get("stage1_cleanup", not is_stock))
     heal_void_texels = bool(inp.get("heal_void_texels", not is_stock))
-    output_glb_path = str(inp.get("output_glb_path") or "").strip()
-
-    req_opts: Dict[str, Any] = {
-        "mode": mode,
-        "skip_texture": skip_texture,
-        "lift_black_floor": lift_black_floor,
-        "black_floor": black_floor,
-        "geom_raw_rgba": (
-            _make_lifted_black_floor_rgba(geom_base_img, black_floor=black_floor)
-            if lift_black_floor
-            else (geom_base_img if color_harmonized else None)
-        ),
-        "front_hi_rgba": _prepare_aligned_hi_rgba(raw_img, target_res=2048) if (enhance_front and not skip_texture) else None,
-        "enhance_front_texture": enhance_front and not skip_texture,
-        "solid_remesh": solid_remesh,
-        "remesh_band": float(inp.get("remesh_band", 0.60)),
-        "remesh_project": float(inp.get("remesh_project", 0.70)),
-        "remesh_fill": float(inp.get("remesh_fill", 3.5)),
-        "dc_max_res": int(inp.get("dc_max_res", 1024)),
-        "stage1_cleanup": stage1_cleanup,
-        "heal_void_texels": heal_void_texels and not skip_texture,
-        "opaque_alpha": not is_stock,
-        "double_sided": not is_stock,
-        "hq_diagnostics": {
-            "color_harmonized": color_harmonized,
-            "use_teacher_texture": use_teacher_texture and not skip_texture,
-            "skip_texture": skip_texture,
-        },
-    }
+    default_max_tokens = 49_152 if (is_stock or is_mv) else 57_344
+    upper_tok = 49_152 if (is_mv and _should_offload()) else 65_536
+    max_tokens = max(24_576, min(upper_tok, int(inp.get("max_num_tokens", default_max_tokens))))
 
     workdir = tempfile.mkdtemp(prefix=f"sprint3d_{job_id}_")
-    try:
-        in_path = os.path.join(workdir, "input.png")
-        raw_img.save(in_path)
-        glb_path = os.path.join(workdir, "model.glb")
+    model: Any = None
+    mv_pipe: Any = None
+    rgba_views_for_post: Optional[List[Image.Image]] = None
+    disabled_levers_list: List[str] = []
 
+    try:
+        glb_path = os.path.join(workdir, "model.glb")
         t_gen = time.time()
         torch.manual_seed(seed)
-        try:
-            with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
-                result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
-        except torch.cuda.OutOfMemoryError:
-            _restore_for_shape_stage(model)
-            if max_tokens <= 45_056:
-                raise
-            fallback_tokens = 45_056 if max_tokens <= 49_152 else 49_152
-            print(f"[sprint3d] CUDA OOM at max_tokens={max_tokens}; tier-1 retry at {fallback_tokens}", flush=True)
-            gc.collect()
-            torch.cuda.empty_cache()
-            req_sampling = dataclasses.replace(req_sampling, hr_max_tokens=fallback_tokens)
-            req_opts.setdefault("hq_diagnostics", {})["oom_fallback_tokens"] = fallback_tokens
-            torch.manual_seed(seed)
-            with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
-                result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
+
+        if is_mv:
+            with ThreadPoolExecutor(max_workers=4) as vpool:
+                raw_views = list(vpool.map(load_input_image, [str(v) for v in views_input[:4]]))
+            mv_sanitize = bool(inp.get("sanitize_cutout", False))
+            rgba_views = [
+                (_strip_cast_ground_shadow_rgba(_sanitize_cutout_rgba(v)) if mv_sanitize else _strip_cast_ground_shadow_rgba(v))
+                if _has_alpha_cutout(v)
+                else v
+                for v in raw_views
+            ]
+            mv_pipe = load_mv_pipeline()
+            mv_steps = max(4, min(30, int(inp.get("steps", inp.get("teacher_steps", 16)))))
+            mv_tex_steps = max(4, min(20, int(inp.get("teacher_texture_steps", min(mv_steps, 12)))))
+            mv_guidance = float(inp.get("mv_guidance", 7.5))
+            ss_params: Dict[str, Any] = {"steps": mv_steps, "guidance_strength": mv_guidance, "guidance_rescale": 0.7, "rescale_t": 5.0}
+            shape_params: Dict[str, Any] = {"steps": mv_steps, "guidance_strength": mv_guidance, "guidance_rescale": 0.5, "rescale_t": 3.0}
+            tex_params: Dict[str, Any] = {"steps": mv_tex_steps, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
+            if isinstance(inp.get("sparse_structure_sampler_params"), dict):
+                ss_params.update(inp["sparse_structure_sampler_params"])
+            if isinstance(inp.get("shape_slat_sampler_params"), dict):
+                shape_params.update(inp["shape_slat_sampler_params"])
+            if isinstance(inp.get("tex_slat_sampler_params"), dict):
+                tex_params.update(inp["tex_slat_sampler_params"])
+
+            enhance_front_mv = bool(inp.get("enhance_front_texture_mv", False)) and not skip_texture
+            req_opts: Dict[str, Any] = {
+                "mode": "mv_g75",
+                "is_mv": True,
+                "skip_texture": skip_texture,
+                "lift_black_floor": True,
+                "front_hi_rgba": rgba_views[0] if enhance_front_mv else None,
+                "camera_params": {"camera_angle_x": CANONICAL_CAMERA_ANGLE_X, "distance": CANONICAL_RADIUS, "mesh_scale": 1.0} if enhance_front_mv else None,
+                "enhance_front_texture": enhance_front_mv,
+                "solid_remesh": solid_remesh,
+                "remesh_band": float(inp.get("remesh_band", 0.60)),
+                "remesh_project": float(inp.get("remesh_project", 0.70)),
+                "remesh_fill": float(inp.get("remesh_fill", 3.5)),
+                "dc_max_res": int(inp.get("dc_max_res", 1024)),
+                "stage1_cleanup": stage1_cleanup,
+                "heal_void_texels": heal_void_texels and not skip_texture,
+                "opaque_alpha": True,
+                "double_sided": True,
+                "hq_diagnostics": {
+                    "is_mv": True,
+                    "view_count": len(rgba_views),
+                    "mv_steps": mv_steps,
+                    "skip_texture": skip_texture,
+                },
+            }
+            try:
+                result = _run_mv_turbo_hq(
+                    mv_pipe,
+                    rgba_views,
+                    inp.get("transforms"),
+                    glb_path,
+                    seed,
+                    decimation_target,
+                    texture_size,
+                    skip_texture,
+                    max_tokens,
+                    ss_params,
+                    shape_params,
+                    tex_params,
+                    req_opts,
+                )
+            except torch.cuda.OutOfMemoryError:
+                _restore_mv_for_shape_stage(mv_pipe)
+                if max_tokens <= 45_056:
+                    raise
+                fallback_tokens = 45_056 if max_tokens <= 49_152 else 49_152
+                print(f"[sprint3d-mv] CUDA OOM at max_tokens={max_tokens}; tier-1 retry at {fallback_tokens}", flush=True)
+                gc.collect()
+                torch.cuda.empty_cache()
+                req_opts.setdefault("hq_diagnostics", {})["oom_fallback_tokens"] = fallback_tokens
+                result = _run_mv_turbo_hq(
+                    mv_pipe,
+                    rgba_views,
+                    inp.get("transforms"),
+                    glb_path,
+                    seed,
+                    decimation_target,
+                    texture_size,
+                    skip_texture,
+                    fallback_tokens,
+                    ss_params,
+                    shape_params,
+                    tex_params,
+                    req_opts,
+                )
+            rgba_views_for_post = req_opts.get("aligned_mv_views") or rgba_views
+        else:
+            raw_img = load_input_image(str(inp.get("image") or ""))
+            if not _has_alpha_cutout(raw_img):
+                raise ValueError("Sprint3D worker needs an RGBA cutout (transparent background); RMBG-2.0 is not available")
+            if bool(inp.get("sanitize_cutout", not is_stock)):
+                raw_img = _strip_cast_ground_shadow_rgba(_sanitize_cutout_rgba(raw_img))
+            geom_base_img = raw_img
+
+            color_ref_raw = str(inp.get("color_ref_image") or "").strip()
+            color_harmonized = False
+            if color_ref_raw and not is_stock and not skip_texture:
+                ref_img = load_input_image(color_ref_raw)
+                raw_img = _harmonize_cutout_to_ref_oklab(raw_img, ref_img)
+                color_harmonized = True
+
+            model = load_model()
+            from sprint3d import config as s3d_config
+
+            s3d_config.EXPORT = s3d_config.ExportSettings(decimation_target=decimation_target, texture_size=texture_size)
+
+            use_teacher_texture = bool(inp.get("use_teacher_texture", not is_stock))
+            disable_list: List[str] = ["mesh_prep_worker_thread", "texture_side_stream", "fold_lora_fine_shape"]
+            if skip_texture:
+                disable_list.append("lean_glb_writer")
+            if not is_stock:
+                disable_list.extend(["adaptive_remesh", "fast_gpu_simplify"])
+            if use_teacher_texture:
+                disable_list.append("texture_student")
+            if mode == "hybrid_fine_g5":
+                disable_list.append("fine_shape_student")
+            elif mode == "hybrid_g5":
+                disable_list.extend(["structure_student", "coarse_shape_student", "fine_shape_student"])
+            if isinstance(inp.get("disable_levers"), list):
+                for lv_name in inp["disable_levers"]:
+                    if isinstance(lv_name, str) and lv_name not in disable_list:
+                        disable_list.append(lv_name)
+
+            req_levers = s3d_config.Levers().with_disabled(disable_list)
+            disabled_levers_list = req_levers.disabled()
+            teacher_guidance = float(inp.get("teacher_guidance", 5.0))
+            teacher_steps = max(4, min(30, int(inp.get("teacher_steps", inp.get("steps", 12)))))
+            teacher_tex_steps = max(4, min(20, int(inp.get("teacher_texture_steps", 12))))
+
+            ss_seed = seed if seed_all_stages else 42
+            lr_seed = ((seed * 1315423911) & 0x7FFFFFFF) if seed_all_stages else 0
+            req_sampling = dataclasses.replace(
+                model.config.sampling,
+                structure_noise_seed=ss_seed,
+                coarse_noise_seed=lr_seed,
+                teacher_structure_steps=teacher_steps,
+                teacher_shape_steps=teacher_steps,
+                teacher_texture_steps=teacher_tex_steps,
+                hr_max_tokens=max_tokens,
+            )
+
+            lift_black_floor = bool(inp.get("lift_black_floor", not is_stock))
+            black_floor = float(inp.get("black_floor", 0.15))
+            enhance_front = bool(inp.get("enhance_front_texture", not is_stock))
+            use_silhouette_guard = bool(inp.get("silhouette_guard", False))
+
+            req_opts = {
+                "mode": mode,
+                "skip_texture": skip_texture,
+                "lift_black_floor": lift_black_floor,
+                "black_floor": black_floor,
+                "geom_raw_rgba": (
+                    _make_lifted_black_floor_rgba(geom_base_img, black_floor=black_floor)
+                    if lift_black_floor
+                    else (geom_base_img if color_harmonized else None)
+                ),
+                "silhouette_rgba": _prepare_aligned_hi_rgba(geom_base_img, target_res=512) if use_silhouette_guard else None,
+                "front_hi_rgba": _prepare_aligned_hi_rgba(raw_img, target_res=2048) if (enhance_front and not skip_texture) else None,
+                "enhance_front_texture": enhance_front and not skip_texture,
+                "solid_remesh": solid_remesh,
+                "remesh_band": float(inp.get("remesh_band", 0.60)),
+                "remesh_project": float(inp.get("remesh_project", 0.70)),
+                "remesh_fill": float(inp.get("remesh_fill", 3.5)),
+                "dc_max_res": int(inp.get("dc_max_res", 1024)),
+                "stage1_cleanup": stage1_cleanup,
+                "heal_void_texels": heal_void_texels and not skip_texture,
+                "opaque_alpha": not is_stock,
+                "double_sided": not is_stock,
+                "hq_diagnostics": {
+                    "color_harmonized": color_harmonized,
+                    "use_teacher_texture": use_teacher_texture and not skip_texture,
+                    "skip_texture": skip_texture,
+                },
+            }
+
+            in_path = os.path.join(workdir, "input.png")
+            raw_img.save(in_path)
+            try:
+                with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
+                    result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
+            except torch.cuda.OutOfMemoryError:
+                _restore_for_shape_stage(model)
+                if max_tokens <= 45_056:
+                    raise
+                fallback_tokens = 45_056 if max_tokens <= 49_152 else 49_152
+                print(f"[sprint3d] CUDA OOM at max_tokens={max_tokens}; tier-1 retry at {fallback_tokens}", flush=True)
+                gc.collect()
+                torch.cuda.empty_cache()
+                req_sampling = dataclasses.replace(req_sampling, hr_max_tokens=fallback_tokens)
+                req_opts.setdefault("hq_diagnostics", {})["oom_fallback_tokens"] = fallback_tokens
+                torch.manual_seed(seed)
+                with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
+                    result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
 
         timings = result["timings"]
         stats = result.get("stats", {})
-        e2e = float(timings.get("e2e_s", time.time() - t_gen))
+        gpu_e2e = float(timings.get("e2e_s", time.time() - t_gen))
         export_sec = round(float(timings.get("to_glb_s", 0.0)) + float(timings.get("export_s", 0.0)), 2)
-        gen_sec = round(max(e2e - export_sec, 0.0), 2)
-        glb_bytes = os.path.getsize(glb_path)
+        gen_sec = round(max(gpu_e2e - export_sec, 0.0), 2)
+
+        if save_raw_glb_path:
+            os.makedirs(os.path.dirname(os.path.abspath(save_raw_glb_path)), exist_ok=True)
+            shutil.copyfile(glb_path, save_raw_glb_path)
 
         try:
             mesh_stats: Optional[Dict[str, Any]] = _glb_mesh_stats(glb_path)
         except Exception:  # noqa: BLE001
             mesh_stats = None
 
+        post_extra: Dict[str, Any] = {}
+        post_sec = 0.0
+        if finalize_glb and os.path.isfile("/app/glb_postprocess_cli.cjs"):
+            try:
+                post_out = _run_node_glb_postprocess(glb_path, workdir, rgba_views_for_post, is_mv, skip_texture)
+                if post_out is not None:
+                    final_glb_path, post_stats, post_sec = post_out
+                    glb_path = final_glb_path
+                    if post_stats:
+                        mesh_stats = post_stats
+                    post_extra = {
+                        "already_finalized": True,
+                        "postprocess_sec": post_sec,
+                    }
+                    timings["postprocess_s"] = post_sec
+            except Exception as post_exc:  # noqa: BLE001
+                print(f"[sprint3d] Warning: Node GLB post-processing failed, keeping raw GLB: {post_exc}", flush=True)
+
+        e2e = gpu_e2e + post_sec
+        glb_bytes = os.path.getsize(glb_path)
         clean_timings = {k: round(v, 3) for k, v in timings.items() if isinstance(v, (int, float))}
+        clean_timings["gpu_e2e_s"] = round(gpu_e2e, 3)
+        clean_timings["e2e_s"] = round(e2e, 3)
+
         if skip_texture:
             paint_sec = 0.0
             no_paint_sec = round(e2e, 2)
@@ -2607,15 +4097,18 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                     + float(clean_timings.get("glb_finish_s", 0.0))
                 ),
             )
-            paint_sec = round(tex_stage_s + uv_unwrap_s + float(clean_timings.get("cluster_s", 0.0)), 2)
+            mv_enh_est = max(0.0, post_sec - 2.2) if (is_mv and post_sec > 2.2) else 0.0
+            paint_sec = round(tex_stage_s + uv_unwrap_s + float(clean_timings.get("cluster_s", 0.0)) + mv_enh_est, 2)
             no_paint_sec = round(max(0.0, e2e - paint_sec), 2)
 
+        pipe_tag = f"sprint3d_{'mv' if is_mv else mode}_{stats.get('resolution', 1536)}{'_clay' if skip_texture else ''}"
         out: Dict[str, Any] = {
-            "engine": "sprint3d",
-            "mode": mode,
+            "engine": "sprint3d_mv" if is_mv else "sprint3d",
+            "mode": "mv" if is_mv else mode,
+            "is_mv": is_mv,
             "seed": seed,
             "seed_all_stages": seed_all_stages,
-            "pipeline_type": f"sprint3d_{mode}_{stats.get('resolution', 1536)}{'_clay' if skip_texture else ''}",
+            "pipeline_type": pipe_tag,
             "resolution": stats.get("resolution"),
             "ss_tokens": stats.get("ss_tokens"),
             "hr_tokens": stats.get("hr_tokens"),
@@ -2625,7 +4118,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "skip_texture": skip_texture,
             "faces": stats.get("output_faces"),
             "gen_sec": gen_sec,
-            "export_sec": export_sec,
+            "export_sec": round(export_sec + post_sec, 2),
             "no_paint_sec": no_paint_sec,
             "paint_sec": paint_sec,
             "e2e_s": round(e2e, 2),
@@ -2633,9 +4126,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "cuda_peak_allocated_mib": stats.get("cuda_peak_allocated_mib"),
             "mesh_stats": mesh_stats,
             "hq_diagnostics": req_opts.get("hq_diagnostics"),
-            "disabled_levers": req_levers.disabled(),
+            "disabled_levers": disabled_levers_list,
             "is_first_job": is_first_job,
             "boot_metrics": _BOOT_METRICS,
+            **post_extra,
         }
         if output_glb_path:
             os.makedirs(os.path.dirname(os.path.abspath(output_glb_path)), exist_ok=True)
@@ -2657,7 +4151,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         return out
     finally:
         try:
-            _restore_for_shape_stage(model)
+            if model is not None:
+                _restore_for_shape_stage(model)
+            elif mv_pipe is not None:
+                _restore_mv_for_shape_stage(mv_pipe)
         except Exception:  # noqa: BLE001
             pass
         gc.collect()
@@ -2720,14 +4217,22 @@ def _format_local_job_locked(rec: Dict[str, Any], now: Optional[float] = None) -
     }
 
 
+def _preload_preferred_pipeline() -> None:
+    pref = os.environ.get("PRELOAD_PIPELINE_MODE", "mv").strip().lower()
+    if pref == "mv" and _has_mv_weights():
+        load_mv_pipeline()
+    else:
+        load_model()
+
+
 def _local_gpu_worker_loop() -> None:
     global _LOCAL_IN_PROGRESS, _LOCAL_COMPLETED_CNT, _LOCAL_FAILED_CNT, _LOCAL_BOOT_LOADING
     if os.environ.get("LOCAL_LAZY_LOAD", "0") != "1":
         with _LOCAL_LOCK:
             _LOCAL_BOOT_LOADING = True
         try:
-            load_model()
-            if os.environ.get("WARMUP_ON_BOOT", "0") == "1":
+            _preload_preferred_pipeline()
+            if os.environ.get("WARMUP_ON_BOOT", "0") == "1" and _MODEL is not None:
                 warmup_on_boot()
         except Exception as boot_exc:  # noqa: BLE001
             print(f"[sprint3d-local] Warning: boot preload failed: {boot_exc}\n{traceback.format_exc()}", flush=True)
@@ -2841,7 +4346,8 @@ class _LocalSprint3DHTTPHandler(http.server.BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "engine": "sprint3d_turbo_hq_v8",
-                    "ready": _MODEL is not None,
+                    "ready": (_MODEL is not None) or (_MV_PIPE is not None),
+                    "active_mode": "mv" if _MV_PIPE is not None else ("single" if _MODEL is not None else None),
                     "busy": bool(boot_busy or (in_prog + qlen) > 0),
                     "in_progress": in_prog,
                     "in_queue": qlen,
@@ -2882,7 +4388,7 @@ class _LocalSprint3DHTTPHandler(http.server.BaseHTTPRequestHandler):
             return
 
         require_idle = bool(body.get("require_idle", False))
-        default_max_q = 2 if path == "/run" else 32
+        default_max_q = 32
         try:
             max_queue = int(body.get("max_queue", default_max_q))
         except (TypeError, ValueError):
@@ -2961,7 +4467,7 @@ if __name__ == "__main__":
         run_local_http_server()
     else:
         if os.environ.get("PRELOAD_MODEL_ON_BOOT", "1") == "1":
-            load_model()
-            if os.environ.get("WARMUP_ON_BOOT", "1") == "1":
+            _preload_preferred_pipeline()
+            if os.environ.get("WARMUP_ON_BOOT", "1") == "1" and _MODEL is not None:
                 warmup_on_boot()
         runpod.serverless.start({"handler": handler})

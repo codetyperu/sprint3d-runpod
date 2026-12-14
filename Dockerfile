@@ -77,8 +77,20 @@ RUN python -c "import json, torch; src = {s['name']: s for s in json.load(open('
 RUN python /opt/sprint3d/scripts/download_weights.py --only students --root ${SPRINT3D_WEIGHTS} \
     && rm -rf ${SPRINT3D_WEIGHTS}/students/.cache /root/.cache/huggingface
 
+# Upgrade third_party/Pixal3D with TencentARC/Pixal3D@f7cf384 Multi-View pipeline & DinoV3ProjMultiViewFeatureExtractor
+COPY pixal3d_mv_overlay/ /opt/sprint3d/third_party/Pixal3D/
+
+# In-container Node 22 + external native/WASM deps for glb_postprocess_cli.cjs (4K MV ZNCC/3D-relief + rotateGlbY180 + Meshopt/WebP)
+RUN python -m pip install nodejs-wheel==22.20.0 \
+    && node -v && npm -v \
+    && npm install --prefix /opt/glb-post --no-audit --no-fund \
+        sharp@0.35.6 meshoptimizer@1.3.0 \
+        @gltf-transform/core@4.5.1 @gltf-transform/extensions@4.5.1 @gltf-transform/functions@4.5.1 \
+        adm-zip@0.5.18 \
+    && NODE_PATH=/opt/glb-post/node_modules node -e "require('sharp'); require('meshoptimizer'); require('@gltf-transform/core'); require('@gltf-transform/extensions'); require('@gltf-transform/functions'); require('adm-zip'); console.log('Baked glb-post deps ok')"
+
 WORKDIR /app
-COPY cellocut_remesh.py flex_gemm_autotune.json handler.py /app/
+COPY cellocut_remesh.py flex_gemm_autotune.json glb_postprocess_cli.cjs handler.py /app/
 
 ENV PYTHONPATH=/app:/opt/sprint3d/src \
     SPRINT3D_OFFLOAD=1 \
