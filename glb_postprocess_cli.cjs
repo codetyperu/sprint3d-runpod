@@ -259,6 +259,13 @@ module.exports = require("meshoptimizer");
 
 /***/ }),
 
+/***/ 481:
+/***/ ((module) => {
+
+module.exports = require("node:readline");
+
+/***/ }),
+
 /***/ 497:
 /***/ (function(__unused_webpack_module, exports, __webpack_require__) {
 
@@ -1161,38 +1168,61 @@ var __importStar = (this && this.__importStar) || (function () {
         return result;
     };
 })();
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 /**
  * Standalone Node CLI entry for GLB post-processing on RunPod.
  *
- * Usage: node glb_postprocess_cli.cjs <jobJsonPath>
+ * Modes:
+ *   1. Legacy JSON-file mode: node glb_postprocess_cli.cjs <jobJsonPath>
+ *   2. Flag CLI mode:         node glb_postprocess_cli.cjs --in <rawGlb> --out <outGlb> [...]
+ *   3. Persistent daemon:     node glb_postprocess_cli.cjs --daemon
+ *      Reads newline-delimited JSON requests
+ *      { id, rawGlb, outGlb, viewsDir, viewCount, skipTexture } on stdin and writes
+ *      single-line JSON { id, ok, stats, outBytes, error } to stdout.
  *
- * Reads a job descriptor JSON ({ rawGlbPath, outGlbPath, viewPaths, isPixal3D, isPaint })
- * from <jobJsonPath>, runs the exact same 3 post-processing steps as
- * lib/glb-worker-entry.ts (enhanceGlbWithMultiview4K -> parseGlbToPrintableMesh
- * stats -> compressGlbBuffer), writes the compressed GLB to outGlbPath and
- * { ok: true, stats, outBytes } to <jobJsonPath>.result.json, then exits 0.
- *
- * Bundled by scripts/build-glb-worker.cjs into runpod-pixal3d/glb_postprocess_cli.cjs.
+ * Bundled by scripts/build-glb-worker.cjs into runpod-pixal3d/glb_postprocess_cli.cjs
+ * and runpod-sprint3d/glb_postprocess_cli.cjs.
  */
 const fs = __importStar(__webpack_require__(24));
+const path = __importStar(__webpack_require__(760));
+const readline = __importStar(__webpack_require__(481));
+const meshoptimizer_1 = __webpack_require__(328);
+const sharp_1 = __importDefault(__webpack_require__(288));
 const glb_compress_1 = __webpack_require__(950);
 const mesh_server_1 = __webpack_require__(497);
 const mv_texture_enhancer_1 = __webpack_require__(758);
 const paint_glb_1 = __webpack_require__(176);
-async function main() {
-    const jobJsonPath = process.argv[2];
-    if (!jobJsonPath) {
-        throw new Error('Usage: node glb_postprocess_cli.cjs <jobJsonPath>');
+async function processJob(job) {
+    const rawGlbPath = String(job.rawGlbPath || job.rawGlb || '');
+    const outGlbPath = String(job.outGlbPath || job.outGlb || '');
+    if (!rawGlbPath || !outGlbPath) {
+        throw new Error('Missing rawGlb/rawGlbPath or outGlb/outGlbPath');
     }
-    const job = JSON.parse(fs.readFileSync(jobJsonPath, 'utf8'));
-    const resultPath = `${jobJsonPath}.result.json`;
-    let rawGlbBuf = fs.readFileSync(job.rawGlbPath);
-    const mvBuffers = Array.isArray(job.viewPaths)
-        ? job.viewPaths.map((p) => fs.readFileSync(p))
-        : [];
+    const skipTexture = Boolean(job.skipTexture);
+    let resolvedViewPaths = [];
+    if (!skipTexture) {
+        if (Array.isArray(job.viewPaths) && job.viewPaths.length > 0) {
+            resolvedViewPaths = job.viewPaths.map(String);
+        }
+        else if (job.viewsDir && Number(job.viewCount || 0) > 0) {
+            const count = Math.min(8, Math.max(0, Math.floor(Number(job.viewCount))));
+            for (let i = 0; i < count; i += 1) {
+                const vp = path.join(String(job.viewsDir), `v${i}.png`);
+                if (fs.existsSync(vp)) {
+                    resolvedViewPaths.push(vp);
+                }
+            }
+        }
+    }
+    const isPaint = Boolean(job.isPaint);
+    const isPixal3D = job.isPixal3D !== undefined ? Boolean(job.isPixal3D) : !isPaint;
+    let rawGlbBuf = fs.readFileSync(rawGlbPath);
+    const mvBuffers = resolvedViewPaths.map((p) => fs.readFileSync(p));
     // Step 1: multiview 4K texture enhancement (same guard as glb-worker-entry).
-    if (job.isPixal3D && mvBuffers.length >= 2) {
+    if (isPixal3D && !skipTexture && mvBuffers.length >= 2) {
         try {
             rawGlbBuf = await (0, mv_texture_enhancer_1.enhanceGlbWithMultiview4K)(rawGlbBuf, mvBuffers);
         }
@@ -1200,12 +1230,12 @@ async function main() {
             console.warn('[glb-postprocess-cli] enhanceGlbWithMultiview4K skipped:', mvErr?.message || mvErr);
         }
     }
-    // Step 2: Pixal3D models come out facing -Z; rotate 180 deg around Y (matches glb-worker-entry).
+    // Step 2: Pixal3D/Sprint3D models come out facing -Z; rotate 180 deg around Y (matches glb-worker-entry).
     let glbBuf;
-    if (job.isPixal3D) {
+    if (isPixal3D) {
         glbBuf = (0, mesh_server_1.rotateGlbY180)(rawGlbBuf);
     }
-    else if (job.isPaint) {
+    else if (isPaint) {
         glbBuf = await (0, paint_glb_1.normalizePaintedGlbPbr)(rawGlbBuf, job.prompt || undefined);
     }
     else {
@@ -1215,11 +1245,131 @@ async function main() {
     const parsed = (0, mesh_server_1.parseGlbToPrintableMesh)(glbBuf, 100);
     // Step 4: meshopt + WebP compression (same as glb-worker-entry).
     const compressedGlb = await (0, glb_compress_1.compressGlbBuffer)(glbBuf);
-    fs.writeFileSync(job.outGlbPath, compressedGlb);
-    fs.writeFileSync(resultPath, JSON.stringify({
-        ok: true,
+    fs.writeFileSync(outGlbPath, compressedGlb);
+    return {
         stats: parsed.stats,
         outBytes: compressedGlb.length,
+    };
+}
+function parseFlagArgs(argv) {
+    const job = {};
+    for (let i = 0; i < argv.length; i += 1) {
+        const arg = argv[i];
+        if (arg === '--in' && i + 1 < argv.length) {
+            job.rawGlb = argv[++i];
+        }
+        else if (arg === '--out' && i + 1 < argv.length) {
+            job.outGlb = argv[++i];
+        }
+        else if (arg === '--views-dir' && i + 1 < argv.length) {
+            job.viewsDir = argv[++i];
+        }
+        else if (arg === '--view-count' && i + 1 < argv.length) {
+            job.viewCount = Number(argv[++i]);
+        }
+        else if (arg === '--skip-texture') {
+            job.skipTexture = true;
+        }
+        else if (arg === '--no-pixal3d') {
+            job.isPixal3D = false;
+        }
+        else if (arg === '--paint') {
+            job.isPaint = true;
+        }
+        else if (arg === '--prompt' && i + 1 < argv.length) {
+            job.prompt = argv[++i];
+        }
+    }
+    return job;
+}
+async function runDaemon() {
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const toStderr = (...args) => {
+        console.error(...args);
+    };
+    console.log = toStderr;
+    console.info = toStderr;
+    console.debug = toStderr;
+    console.warn = toStderr;
+    // Pre-warm WASM meshoptimizer and native sharp/libvips once on daemon boot.
+    try {
+        await meshoptimizer_1.MeshoptEncoder.ready;
+        await meshoptimizer_1.MeshoptDecoder.ready;
+        await (0, sharp_1.default)({
+            create: {
+                width: 2,
+                height: 2,
+                channels: 4,
+                background: { r: 0, g: 0, b: 0, alpha: 255 },
+            },
+        })
+            .webp({ quality: 82 })
+            .toBuffer();
+    }
+    catch (warmErr) {
+        console.error('[glb-postprocess-cli] Daemon pre-warm notice:', warmErr?.message || warmErr);
+    }
+    const rl = readline.createInterface({
+        input: process.stdin,
+        crlfDelay: Infinity,
+        terminal: false,
+    });
+    for await (const rawLine of rl) {
+        const line = rawLine.trim();
+        if (!line)
+            continue;
+        let reqId = null;
+        try {
+            const req = JSON.parse(line);
+            reqId = req?.id ?? null;
+            if (req?.ping) {
+                origStdoutWrite(JSON.stringify({ id: reqId, ok: true, stats: null, error: null }) + '\n');
+                continue;
+            }
+            const res = await processJob(req);
+            origStdoutWrite(JSON.stringify({
+                id: reqId,
+                ok: true,
+                stats: res.stats,
+                outBytes: res.outBytes,
+                error: null,
+            }) + '\n');
+        }
+        catch (err) {
+            origStdoutWrite(JSON.stringify({
+                id: reqId,
+                ok: false,
+                stats: null,
+                error: err?.message || String(err),
+            }) + '\n');
+        }
+    }
+    process.exit(0);
+}
+async function main() {
+    const argv = process.argv.slice(2);
+    if (argv.includes('--daemon')) {
+        await runDaemon();
+        return;
+    }
+    const firstArg = argv[0];
+    if (!firstArg) {
+        throw new Error('Usage: node glb_postprocess_cli.cjs <jobJsonPath> | --in <rawGlb> --out <outGlb> | --daemon');
+    }
+    if (firstArg.startsWith('--')) {
+        const job = parseFlagArgs(argv);
+        const res = await processJob(job);
+        console.log(JSON.stringify({ ok: true, stats: res.stats, outBytes: res.outBytes }));
+        return;
+    }
+    const jobJsonPath = firstArg;
+    const job = JSON.parse(fs.readFileSync(jobJsonPath, 'utf8'));
+    const resultPath = `${jobJsonPath}.result.json`;
+    const res = await processJob(job);
+    fs.writeFileSync(resultPath, JSON.stringify({
+        ok: true,
+        stats: res.stats,
+        outBytes: res.outBytes,
     }));
 }
 main()
@@ -4843,6 +4993,13 @@ async function enhanceGlbWithMultiview4K(glbBuffer, viewPngBuffers) {
     return buildGlbV2(gltf, newBin);
 }
 
+
+/***/ }),
+
+/***/ 760:
+/***/ ((module) => {
+
+module.exports = require("node:path");
 
 /***/ }),
 

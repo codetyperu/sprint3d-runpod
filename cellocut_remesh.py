@@ -1373,7 +1373,7 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
             for cs in range(0, enc_cand.numel(), _VOXEL_CHUNK):
                 ci = enc_cand[cs : cs + _VOXEL_CHUNK]
                 p_c = tet_pts[tets[ci]].mean(1).to(device=device, dtype=torch.float32)
-                is_enc = _sky26_enclosed(p_c, max_sky=2)
+                is_enc = _sky26_enclosed(p_c, max_sky=4)
                 interior_enc[ci[is_enc.to(ci.device)]] = True
     else:
         interior_enc = None
@@ -1529,6 +1529,8 @@ def remesh_narrow_band_dc(
     cell_size = scale / resolution
     udf, corner_closest, corner_tri = _udf_exact(corner_world, tri_verts_g, tree=_band_tree)
     corner_valid = corner_tri >= 0
+    solid_locator = None
+    solid_tets = None
     if use_sdf:
         sign = torch.ones_like(udf)
         n_for_corner = tri_face_normals_all[corner_tri.clamp(min=0)]
@@ -1550,6 +1552,8 @@ def remesh_narrow_band_dc(
                     None if colors is None else colors.new_empty((0, colors.shape[1])))
         tet_pts, tets, nbr, solid, cut_tri = _solid_partition(shell_v, tri_verts_g, _band_tree, eps, fill, scale=float(scale))
         locate = _tet_locator(tet_pts, tets, nbr)
+        solid_locator = locate
+        solid_tets = solid
         del shell_v, tet_pts, tets, nbr
         tick()
         # where the solid closes an opening its boundary crosses open space: widen the band to it
@@ -1702,7 +1706,32 @@ def remesh_narrow_band_dc(
             w_n = float(project_back) * (u_n * u_n * (3.0 - 2.0 * u_n))
             u_t = ((0.70 * cell_size - d) / max(1e-12, 0.35 * cell_size)).clamp(0.0, 1.0)
             w_t = float(project_back) * 0.5 * (u_t * u_t * (3.0 - 2.0 * u_t))
-            dual_verts = dual_verts + w_n[:, None] * (dn_clamped * v_nrm) + w_t[:, None] * dt_clamped
+
+            if solid_locator is not None and solid_tets is not None:
+                probe_depth = max(1.45 * eps, 0.90 * cell_size)
+                p_behind = closest_pts - probe_depth * v_nrm
+                backed_by_solid = torch.zeros(dual_verts.shape[0], dtype=torch.bool, device=dual_verts.device)
+                for cs in range(0, p_behind.shape[0], _POINT_CHUNK):
+                    pb_c = p_behind[cs : cs + _POINT_CHUNK]
+                    tet_b = solid_locator(pb_c)
+                    bs_c = (tet_b >= 0) & solid_tets[tet_b.clamp(min=0).to(solid_tets.device)].to(tet_b.device)
+                    backed_by_solid[cs : cs + pb_c.shape[0]] = bs_c
+                disp_n_solid = w_n[:, None] * (dn_clamped * v_nrm)
+                disp_t_solid = w_t[:, None] * dt_clamped
+                pad_out = (0.80 * cell_size - d).clamp(min=0.0, max=0.40 * cell_size)
+                disp_n_thin = pad_out[:, None] * v_nrm
+                thin_t_mask = (dn.squeeze(-1) >= 0)[:, None]
+                disp_t_thin = torch.where(thin_t_mask, 0.5 * w_t[:, None] * dt_clamped, torch.zeros_like(dt_clamped))
+                dual_verts = dual_verts + torch.where(
+                    backed_by_solid[:, None],
+                    disp_n_solid + disp_t_solid,
+                    disp_n_thin + disp_t_thin,
+                )
+            else:
+                dual_verts = dual_verts + w_n[:, None] * (dn_clamped * v_nrm) + w_t[:, None] * dt_clamped
+
+        solid_locator = None
+        solid_tets = None
 
         if colors is not None:
             # barycentric-interpolate the input colors at the closest point

@@ -1119,13 +1119,19 @@ def _install_hq_patches() -> None:
     from sprint3d.stages import structure as s3d_structure
     from sprint3d.students import load as s3d_student_load
 
-    # 0a. Single-thread, default-stream UV phase: prevents concurrent nvdiffrast + secondary CUDA stream races
-    # ("CUDA driver error: device not ready" on WSL2 /dev/dxg and multi-context drivers).
+    # 0a. Single-thread, default-stream UV phase for GPU `uv_atlas` (prevents concurrent nvdiffrast / CUDA races
+    # on WSL2 /dev/dxg), while allowing pure-CPU `xatlas` (`tiled_path.uv_phase`, `gpu_chart_segmentation=False`)
+    # to run concurrently on a background thread during `tex_condition + tex_rollout + tex_decode` (zero CUDA/VRAM).
     class _DoneThread:
         def join(self, timeout=None) -> None:
             return None
 
+    _orig_run_in_thread = s3d_streams.run_in_thread
+
     def _sync_run_in_thread(fn: Callable[[], Any], name: str):
+        if name == "uv_phase" and _get_req_opts().get("_cpu_uv_overlap", False):
+            return _orig_run_in_thread(fn, name)
+
         import traceback as _tb
 
         holder: Dict[str, Any] = {}
@@ -1472,9 +1478,33 @@ def _install_hq_patches() -> None:
             ratio = res // ss_resolution
             decoded = F.max_pool3d(decoded.float(), kernel_size=ratio, stride=ratio, padding=0) > 0.5
         coords = torch.argwhere(decoded)[:, [0, 2, 3, 4]].int()
+        if int(coords.shape[0]) > 0:
+            ss_n = int(coords.shape[0])
+            bbox_vol = max(1, int((coords[:, 1:].max(0).values - coords[:, 1:].min(0).values + 1).prod().item()))
+            fill_ratio = ss_n / float(bbox_vol)
+            diag = opts.setdefault("hq_diagnostics", {})
+            diag["ss_fill_ratio"] = round(fill_ratio, 4)
+            if not opts.get("explicit_max_tokens", False) and not opts.get("is_mv", False) and ss_n >= 4600 and fill_ratio >= 0.24:
+                opts["adaptive_hr_max_tokens"] = 49_152
+                diag["adaptive_hr_cap"] = 49_152
+            else:
+                opts["adaptive_hr_max_tokens"] = None
         return coords.to(device=device, dtype=torch.int32)
 
     s3d_structure.decode_support = _hq_decode_support
+
+    _orig_select_fine_support = s3d_shape.select_fine_support
+
+    def _hq_select_fine_support(upsampled_coords, requested_resolution: int = 1536, max_num_tokens: int = 49_152):
+        cap_override = _get_req_opts().get("adaptive_hr_max_tokens")
+        eff_max = min(int(max_num_tokens), int(cap_override)) if cap_override is not None else int(max_num_tokens)
+        return _orig_select_fine_support(
+            upsampled_coords,
+            requested_resolution=requested_resolution,
+            max_num_tokens=eff_max,
+        )
+
+    s3d_shape.select_fine_support = _hq_select_fine_support
 
     # 2. Dual conditioning + 2-phase 32 GB VRAM schedule
     _orig_prepare_image = Sprint3D._prepare_image
@@ -1683,16 +1713,13 @@ def _install_hq_patches() -> None:
             solid_ok = False
             if opts.get("solid_remesh", True):
                 try:
-                    import importlib
                     import cellocut_remesh
-
-                    cellocut_remesh = importlib.reload(cellocut_remesh)
 
                     dc_max_res = int(opts.get("dc_max_res", 1024))
                     dc_res = min(full_res, dc_max_res)
                     dc_band = max(float(opts.get("remesh_band", 0.50)), 0.45)
                     dc_fill = max(0.25, float(opts.get("remesh_fill", 3.5)))
-                    eff_proj = max(0.0, min(float(opts.get("remesh_project", 0.72)), 0.85))
+                    eff_proj = max(0.0, min(float(opts.get("remesh_project", 0.72)), 0.92))
                     rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
                     try:
                         solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
@@ -1877,10 +1904,14 @@ def _install_hq_patches() -> None:
         executor = args[7] if len(args) > 7 else kwargs["executor"]
         stats = args[9] if len(args) > 9 else kwargs["stats"]
 
+        opts["_cpu_uv_overlap"] = not bool(getattr(self.levers, "gpu_chart_segmentation", True))
         if not _should_offload():
-            if skip_tex:
-                return _hq_decode_untextured(self, shape_slat, resolution, timer, executor, stats)
-            return _orig_decode(self, *args, **kwargs)
+            try:
+                if skip_tex:
+                    return _hq_decode_untextured(self, shape_slat, resolution, timer, executor, stats)
+                return _orig_decode(self, *args, **kwargs)
+            finally:
+                opts.pop("_cpu_uv_overlap", None)
         pipe = self.pipe
         opts["_pipe_ref"] = pipe
         torch.cuda.synchronize()
@@ -1897,6 +1928,7 @@ def _install_hq_patches() -> None:
                 return _hq_decode_untextured(self, shape_slat, resolution, timer, executor, stats)
             return _orig_decode(self, *args, **kwargs)
         finally:
+            opts.pop("_cpu_uv_overlap", None)
             opts.pop("_pipe_ref", None)
             _restore_for_shape_stage(self)
 
@@ -1983,16 +2015,13 @@ def _install_hq_patches() -> None:
             remesh_stats: Dict[str, Any] = {}
             solid_ok = False
             try:
-                import importlib
                 import cellocut_remesh
-
-                cellocut_remesh = importlib.reload(cellocut_remesh)
 
                 dc_max_res = int(opts.get("dc_max_res", 1024))
                 dc_res = min(full_res, dc_max_res)
                 dc_band = max(float(opts.get("remesh_band", 0.50)), 0.45)
                 dc_fill = max(0.25, float(opts.get("remesh_fill", 3.5)))
-                eff_proj = max(0.0, min(float(opts.get("remesh_project", 0.72)), 0.85))
+                eff_proj = max(0.0, min(float(opts.get("remesh_project", 0.72)), 0.92))
                 rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale_extent
                 try:
                     solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
@@ -3548,6 +3577,139 @@ def _run_mv_turbo_hq(
             torch.cuda.empty_cache()
 
 
+_NODE_POST_CLI = "/app/glb_postprocess_cli.cjs"
+_NODE_DAEMON_LOCK = threading.Lock()
+_NODE_DAEMON_PROC: Optional[subprocess.Popen] = None
+_NODE_DAEMON_SEQ = 0
+
+
+def _node_post_env() -> Dict[str, str]:
+    env = {**os.environ}
+    if os.path.isdir("/opt/glb-post/node_modules"):
+        env["NODE_PATH"] = "/opt/glb-post/node_modules"
+    return env
+
+
+def _close_node_daemon_locked() -> None:
+    global _NODE_DAEMON_PROC
+    proc = _NODE_DAEMON_PROC
+    _NODE_DAEMON_PROC = None
+    if proc is None:
+        return
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ensure_node_daemon_locked() -> subprocess.Popen:
+    global _NODE_DAEMON_PROC
+    if _NODE_DAEMON_PROC is not None and _NODE_DAEMON_PROC.poll() is None:
+        return _NODE_DAEMON_PROC
+    _close_node_daemon_locked()
+    _NODE_DAEMON_PROC = subprocess.Popen(
+        ["node", "--max-old-space-size=4096", _NODE_POST_CLI, "--daemon"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+        env=_node_post_env(),
+    )
+    return _NODE_DAEMON_PROC
+
+
+def _daemon_roundtrip_locked(payload: Dict[str, Any], timeout_s: float = 240.0) -> Dict[str, Any]:
+    global _NODE_DAEMON_SEQ
+    proc = _ensure_node_daemon_locked()
+    if proc.stdin is None or proc.stdout is None:
+        _close_node_daemon_locked()
+        raise RuntimeError("Node daemon pipes unavailable")
+    _NODE_DAEMON_SEQ += 1
+    req_id = _NODE_DAEMON_SEQ
+    req = {"id": req_id, **payload}
+    proc.stdin.write(json.dumps(req) + "\n")
+    proc.stdin.flush()
+
+    line_holder: Dict[str, Any] = {}
+
+    def _read_line() -> None:
+        try:
+            line_holder["line"] = proc.stdout.readline()  # type: ignore[union-attr]
+        except BaseException as exc:  # noqa: BLE001
+            line_holder["error"] = exc
+
+    reader = threading.Thread(target=_read_line, name="node-daemon-read", daemon=True)
+    reader.start()
+    reader.join(timeout=timeout_s)
+    if reader.is_alive():
+        _close_node_daemon_locked()
+        raise TimeoutError(f"Node GLB post-process daemon timed out after {timeout_s}s")
+    if "error" in line_holder:
+        _close_node_daemon_locked()
+        raise line_holder["error"]
+    raw_line = str(line_holder.get("line") or "").strip()
+    if not raw_line:
+        _close_node_daemon_locked()
+        raise RuntimeError("Node GLB post-process daemon closed stdout unexpectedly")
+    resp = json.loads(raw_line)
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        err_msg = resp.get("error") if isinstance(resp, dict) else "invalid response"
+        raise RuntimeError(f"Node GLB post-process daemon error: {err_msg}")
+    return resp
+
+
+def _warm_node_postprocess_daemon() -> bool:
+    if not os.path.isfile(_NODE_POST_CLI):
+        return False
+    t0 = time.time()
+    try:
+        with _NODE_DAEMON_LOCK:
+            _daemon_roundtrip_locked({"ping": True}, timeout_s=30.0)
+        _BOOT_METRICS["node_daemon_warm"] = True
+        _BOOT_METRICS["node_daemon_warm_sec"] = round(time.time() - t0, 2)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _BOOT_METRICS["node_daemon_warm"] = False
+        _BOOT_METRICS["node_daemon_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        print(f"[sprint3d] Notice: Node daemon warm-up skipped: {exc}", flush=True)
+        return False
+
+
+def _postprocess_via_warm_node(
+    raw_glb_path: str,
+    out_glb_path: str,
+    views_dir: str,
+    view_count: int,
+    skip_texture: bool,
+    timeout_s: float = 240.0,
+) -> Optional[Dict[str, Any]]:
+    if not os.path.isfile(_NODE_POST_CLI):
+        return None
+    with _NODE_DAEMON_LOCK:
+        resp = _daemon_roundtrip_locked(
+            {
+                "rawGlb": raw_glb_path,
+                "outGlb": out_glb_path,
+                "viewsDir": views_dir,
+                "viewCount": int(view_count),
+                "skipTexture": bool(skip_texture),
+                "isPixal3D": True,
+                "isPaint": False,
+            },
+            timeout_s=timeout_s,
+        )
+    return resp
+
+
 def _run_node_glb_postprocess(
     raw_glb_path: str,
     workdir: str,
@@ -3555,8 +3717,7 @@ def _run_node_glb_postprocess(
     is_mv: bool,
     skip_texture: bool,
 ) -> Optional[Tuple[str, Optional[Dict[str, Any]], float]]:
-    post_cli = "/app/glb_postprocess_cli.cjs"
-    if not os.path.isfile(post_cli):
+    if not os.path.isfile(_NODE_POST_CLI):
         return None
     t_post = time.time()
     view_paths: List[str] = []
@@ -3565,8 +3726,23 @@ def _run_node_glb_postprocess(
             vp = os.path.join(workdir, f"v{vi}.png")
             vim.save(vp)
             view_paths.append(vp)
-    job_json_path = os.path.join(workdir, "post_job.json")
     out_glb_path = os.path.join(workdir, "model_final.glb")
+
+    try:
+        daemon_res = _postprocess_via_warm_node(
+            raw_glb_path,
+            out_glb_path,
+            workdir,
+            len(view_paths),
+            skip_texture,
+            timeout_s=240.0,
+        )
+        if daemon_res is not None and os.path.isfile(out_glb_path):
+            return out_glb_path, daemon_res.get("stats"), round(time.time() - t_post, 2)
+    except Exception as daemon_exc:  # noqa: BLE001
+        print(f"[sprint3d] Notice: warm Node daemon fallback to one-shot CLI: {daemon_exc}", flush=True)
+
+    job_json_path = os.path.join(workdir, "post_job.json")
     with open(job_json_path, "w", encoding="utf-8") as jf:
         json.dump(
             {
@@ -3578,18 +3754,26 @@ def _run_node_glb_postprocess(
             },
             jf,
         )
-    env = {**os.environ}
-    if os.path.isdir("/opt/glb-post/node_modules"):
-        env["NODE_PATH"] = "/opt/glb-post/node_modules"
     subprocess.run(
-        ["node", "--max-old-space-size=4096", post_cli, job_json_path],
-        env=env,
+        ["node", "--max-old-space-size=4096", _NODE_POST_CLI, job_json_path],
+        env=_node_post_env(),
         timeout=240,
         check=True,
     )
     with open(job_json_path + ".result.json", "r", encoding="utf-8") as rf:
         post_res = json.load(rf)
     return out_glb_path, post_res.get("stats"), round(time.time() - t_post, 2)
+
+
+def _pick_workdir_parent() -> Optional[str]:
+    shm_dir = "/dev/shm"
+    try:
+        if os.path.isdir(shm_dir) and os.access(shm_dir, os.W_OK | os.X_OK):
+            if shutil.disk_usage(shm_dir).free >= 1024 * 1024 * 1024:
+                return shm_dir
+    except OSError:
+        pass
+    return None
 
 
 def _set_lora_enabled(flow_model: Any, enabled: bool) -> None:
@@ -3651,6 +3835,7 @@ def warmup_on_boot() -> None:
     t0 = time.time()
     workdir = tempfile.mkdtemp(prefix="s3d_warm_")
     try:
+        _warm_node_postprocess_daemon()
         path = os.path.join(workdir, "warm.png")
         _make_synthetic_warmup_rgba(512).save(path)
         m = load_model()
@@ -3788,6 +3973,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             load_mv_pipeline()
         else:
             load_model()
+        _warm_node_postprocess_daemon()
         out_warm: Dict[str, Any] = {
             "ok": True,
             "engine": "sprint3d_turbo_hq_v8",
@@ -3826,11 +4012,12 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     solid_remesh = bool(inp.get("solid_remesh", bool(inp.get("remesh", not is_stock))))
     stage1_cleanup = bool(inp.get("stage1_cleanup", not is_stock))
     heal_void_texels = bool(inp.get("heal_void_texels", not is_stock))
-    default_max_tokens = 49_152 if (is_stock or is_mv) else 57_344
-    upper_tok = 49_152 if (is_mv and _should_offload()) else 65_536
+    explicit_max_tokens = inp.get("max_num_tokens") is not None
+    default_max_tokens = 49_152 if (is_stock or is_mv) else 72_000
+    upper_tok = 49_152 if (is_mv and _should_offload()) else 73_728
     max_tokens = max(24_576, min(upper_tok, int(inp.get("max_num_tokens", default_max_tokens))))
 
-    workdir = tempfile.mkdtemp(prefix=f"sprint3d_{job_id}_")
+    workdir = tempfile.mkdtemp(prefix=f"sprint3d_{job_id}_", dir=_pick_workdir_parent())
     model: Any = None
     mv_pipe: Any = None
     rgba_views_for_post: Optional[List[Image.Image]] = None
@@ -3971,7 +4158,11 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             req_levers = s3d_config.Levers().with_disabled(disable_list)
             disabled_levers_list = req_levers.disabled()
             teacher_guidance = float(inp.get("teacher_guidance", 5.0))
-            teacher_steps = max(4, min(30, int(inp.get("teacher_steps", inp.get("steps", 12)))))
+            teacher_shape_steps = max(4, min(30, int(inp.get("teacher_shape_steps", inp.get("teacher_steps", inp.get("steps", 12))))))
+            teacher_structure_steps = max(
+                4,
+                min(40, int(inp.get("teacher_structure_steps", max(20, teacher_shape_steps) if not is_stock else teacher_shape_steps))),
+            )
             teacher_tex_steps = max(4, min(20, int(inp.get("teacher_texture_steps", 12))))
 
             ss_seed = seed if seed_all_stages else 42
@@ -3980,8 +4171,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 model.config.sampling,
                 structure_noise_seed=ss_seed,
                 coarse_noise_seed=lr_seed,
-                teacher_structure_steps=teacher_steps,
-                teacher_shape_steps=teacher_steps,
+                teacher_structure_steps=teacher_structure_steps,
+                teacher_shape_steps=teacher_shape_steps,
                 teacher_texture_steps=teacher_tex_steps,
                 hr_max_tokens=max_tokens,
             )
@@ -3993,6 +4184,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
             req_opts = {
                 "mode": mode,
+                "explicit_max_tokens": explicit_max_tokens,
                 "skip_texture": skip_texture,
                 "lift_black_floor": lift_black_floor,
                 "black_floor": black_floor,
@@ -4027,13 +4219,15 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                     result = model.run(in_path, glb_path, object_id=object_id, seed=seed, work_dir=workdir)
             except torch.cuda.OutOfMemoryError:
                 _restore_for_shape_stage(model)
-                if max_tokens <= 45_056:
+                eff_cur_tokens = min(max_tokens, int(req_opts.get("adaptive_hr_max_tokens") or max_tokens))
+                if eff_cur_tokens <= 45_056:
                     raise
-                fallback_tokens = 45_056 if max_tokens <= 49_152 else 49_152
-                print(f"[sprint3d] CUDA OOM at max_tokens={max_tokens}; tier-1 retry at {fallback_tokens}", flush=True)
+                fallback_tokens = 55_296 if eff_cur_tokens > 55_296 else 45_056
+                print(f"[sprint3d] CUDA OOM at max_tokens={eff_cur_tokens}; tier-1 retry at {fallback_tokens}", flush=True)
                 gc.collect()
                 torch.cuda.empty_cache()
                 req_sampling = dataclasses.replace(req_sampling, hr_max_tokens=fallback_tokens)
+                req_opts["adaptive_hr_max_tokens"] = fallback_tokens
                 req_opts.setdefault("hq_diagnostics", {})["oom_fallback_tokens"] = fallback_tokens
                 torch.manual_seed(seed)
                 with _request_runtime_scope(model, req_levers, req_sampling, teacher_guidance, req_opts):
@@ -4223,6 +4417,7 @@ def _preload_preferred_pipeline() -> None:
         load_mv_pipeline()
     else:
         load_model()
+    _warm_node_postprocess_daemon()
 
 
 def _local_gpu_worker_loop() -> None:
